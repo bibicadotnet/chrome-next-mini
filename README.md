@@ -5,7 +5,7 @@ Phiên bản tối giản, dùng các logic có sẵn từ [Chrome++ Next](https
 
 - Chỉ giữ lại tính năng Portable, loại bỏ phần lớn tính năng nâng cao của bản gốc Chrome++
   
-Phiên bản ổn định hiện tại v1.0.8, gần như không cần bảo trì, trừ khi lõi Chromium thay đổi hoàn toàn cấu trúc
+Phiên bản hiện tại v1.0.9, gần như không cần bảo trì, trừ khi lõi Chromium thay đổi hoàn toàn cấu trúc
 
 ### Cài đặt và sử dụng
 Download edge_portable-*.zip tại release, giải nén
@@ -22,7 +22,7 @@ Phương pháp patch để chạy ở chế độ di động, Microsoft Defender
 [general]
 data_dir=%app%\..\Data
 cache_dir=%app%\..\Cache
-command_line=
+command_line=--no-first-run --no-default-browser-check
 ignore_policies=0
 win32k=0
 policy_key=Portable
@@ -30,6 +30,10 @@ policy_key=Portable
 
 Giải thích chi tiết các cấu hình:
 
+- `data_dir`, `cache_dir`: bỏ trống hoặc xoá dòng thì dùng `..\Data`, `..\Cache` cạnh thư mục chứa `chrome.exe`; đặt `none` thì không truyền tham số, trình duyệt dùng đường dẫn mặc định của nó. Hỗ trợ biến môi trường và `%app%`.
+- `command_line`: các tham số cách nhau bằng ` --`, giá trị có khoảng trắng không cần đặt trong ngoặc kép (giống Chrome++ Next), ví dụ `--user-agent=Mozilla/5.0 (Windows NT 10.0) --no-first-run`. Mỗi tham số phải bắt đầu bằng `--` (tham số một gạch như `-incognito` hoặc URL đứng riêng sẽ bị bỏ qua) và không đặt giá trị trong ngoặc kép (dấu `"` sẽ bị giữ nguyên trong giá trị).
+
+- Các trình duyệt có nhánh policy được nhận (cho `ignore_policies` và `policy_key`): Chrome, Edge, Chromium, Brave, Cốc Cốc, Catsxp, Helium, Vivaldi, Yandex. Trình duyệt khác cần thêm đường dẫn vào bảng `kPolicyPatterns` trong `src/edge_portable.cc`.
 - `ignore_policies` giữ lại, phòng tình huống bạn cần 1 bản portable tách rời hoàn toàn với các cấu hình regedit (`ignore_policies=1` sẽ không dùng các cấu hình trong regedit)
 - `win32k` giữ lại vì không chắc Chromium gặp sự cố nào khi khởi động không (nếu bật trình duyệt, thấy crash ngay, đổi sang `win32k=1`)
 - `policy_key=Portable`: đây là tính năng mới được thêm vào cho Chrome++ Next Mini. Tác dụng của nó là điều hướng trình duyệt đọc cấu hình Registry ở một nhánh riêng biệt, không sử dụng chung nhánh mặc định của hệ thống.
@@ -56,6 +60,6 @@ Windows Registry Editor Version 5.00
 ; Phục hồi về mặc định
 [-HKEY_LOCAL_MACHINE\Software\Policies\Microsoft\Edge_Portable]
 ; Cấu hình cài đặt
-[HKEY_CURRENT_USER\SOFTWARE\Policies\Microsoft\Edge]
+[HKEY_CURRENT_USER\SOFTWARE\Policies\Microsoft\Edge_Portable]
 "ApplicationBoundEncryptionEnabled"=dword:00000000
 ```

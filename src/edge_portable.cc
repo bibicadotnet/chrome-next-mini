@@ -11,11 +11,14 @@
 #include <atomic>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <new>
+#include <optional>
 #include <ranges>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "detours.h"
@@ -81,47 +84,164 @@ EXPORT(_VerQueryValueA_fw)
 EXPORT(_VerQueryValueW_fw)
 
 // ============================================================
-// Helpers
+// Helpers — mirror upstream utils.cc
 // ============================================================
-static std::wstring GetAppDir() {
-  wchar_t path[MAX_PATH];
-  GetModuleFileNameW(nullptr, path, MAX_PATH);
-  PathRemoveFileSpecW(path);
-  return path;
+
+// With long paths enabled the path can pass MAX_PATH, up to the 32767
+// characters of the `\\?\` form.
+static std::wstring GetExePath() {
+  constexpr DWORD kMaxLength = 32768;
+  for (DWORD size = 512; size <= kMaxLength; size *= 2) {
+    std::wstring path(size, L'\0');
+    const DWORD length = GetModuleFileNameW(nullptr, path.data(), size);
+    if (length == 0) return L"";
+    if (length < size) {
+      path.resize(length);
+      return path;
+    }
+  }
+  return L"";
 }
 
-static std::wstring GetIniPath() {
-  return GetAppDir() + L"\\chrome++.ini";
+static const std::wstring& GetAppDir() {
+  static const std::wstring app_dir = [] {
+    const std::wstring path = GetExePath();
+    const size_t pos = path.find_last_of(L'\\');
+    if (pos == std::wstring::npos) return std::wstring();
+    // "C:\chrome.exe" -> "C:\" (keep the root separator).
+    if (pos == 2 && path[1] == L':') return path.substr(0, 3);
+    return path.substr(0, pos);
+  }();
+  return app_dir;
+}
+
+static const std::wstring& GetIniPath() {
+  static const std::wstring ini_path = GetAppDir() + L"\\chrome++.ini";
+  return ini_path;
 }
 
 static std::wstring GetIniString(const wchar_t* section, const wchar_t* key,
-                                  const wchar_t* def = L"") {
-  wchar_t buf[4096];
-  GetPrivateProfileStringW(section, key, def, buf, 4096, GetIniPath().c_str());
-  return buf;
-}
-
-static std::wstring ExpandPath(std::wstring path) {
-  const std::wstring app_dir = GetAppDir();
-  const std::wstring token = L"%app%";
-  size_t pos = 0;
-  while ((pos = path.find(token, pos)) != std::wstring::npos) {
-    path.replace(pos, token.size(), app_dir);
-    pos += app_dir.size();
+                                 const wchar_t* def = L"") {
+  std::vector<wchar_t> buffer(100);
+  while (true) {
+    const DWORD read = GetPrivateProfileStringW(
+        section, key, def, buffer.data(), static_cast<DWORD>(buffer.size()),
+        GetIniPath().c_str());
+    if (read >= buffer.size() - 1) {
+      buffer.resize(buffer.size() * 2);
+    } else {
+      break;
+    }
   }
-  wchar_t expanded[MAX_PATH * 2];
-  if (ExpandEnvironmentStringsW(path.c_str(), expanded, MAX_PATH * 2))
-    path = expanded;
-  wchar_t full[MAX_PATH];
-  if (PathCanonicalizeW(full, path.c_str()))
-    path = full;
-  return path;
+  return buffer.data();
 }
 
-static std::wstring QuoteIfNeeded(const std::wstring& s) {
-  if (s.find(L' ') != std::wstring::npos && s[0] != L'"')
-    return L'"' + s + L'"';
-  return s;
+static int GetIniInt(const wchar_t* section, const wchar_t* key, int def) {
+  return static_cast<int>(
+      GetPrivateProfileIntW(section, key, def, GetIniPath().c_str()));
+}
+
+// Returns the absolute, normalized form of `path`, or `path` unchanged when
+// it can't be resolved.
+static std::wstring GetAbsolutePath(const std::wstring& path) {
+  const DWORD size = GetFullPathNameW(path.c_str(), 0, nullptr, nullptr);
+  if (size == 0) return path;
+  std::wstring buffer(size, L'\0');
+  const DWORD length =
+      GetFullPathNameW(path.c_str(), size, buffer.data(), nullptr);
+  if (length == 0 || length >= size) return path;
+  buffer.resize(length);
+  return buffer;
+}
+
+static std::wstring ExpandEnvironmentPath(const std::wstring& path) {
+  std::vector<wchar_t> buffer(MAX_PATH);
+  DWORD expanded = ExpandEnvironmentStringsW(
+      path.c_str(), buffer.data(), static_cast<DWORD>(buffer.size()));
+  if (expanded == 0) return path;
+  if (expanded > buffer.size()) {
+    buffer.resize(expanded);
+    expanded = ExpandEnvironmentStringsW(
+        path.c_str(), buffer.data(), static_cast<DWORD>(buffer.size()));
+    if (expanded == 0 || expanded > buffer.size()) return path;
+  }
+  return std::wstring(buffer.data());
+}
+
+static void ReplaceStringInPlace(std::wstring& subject,
+                                 std::wstring_view search,
+                                 std::wstring_view replace) {
+  size_t pos = 0;
+  while ((pos = subject.find(search, pos)) != std::wstring::npos) {
+    subject.replace(pos, search.size(), replace);
+    pos += replace.size();
+  }
+}
+
+// Wraps `str` in double quotes when it has a space, doubling any quote inside.
+static std::wstring QuoteSpaceIfNeeded(const std::wstring& str) {
+  if (str.find(L' ') == std::wstring::npos) return str;
+  std::wstring escaped(L"\"");
+  for (wchar_t c : str) {
+    if (c == L'"') escaped += L'"';
+    escaped += c;
+  }
+  escaped += L'"';
+  return escaped;
+}
+
+// Logs a failed Detours transaction to the debugger (DebugView).
+static void LogDetourStatus(const wchar_t* what, LONG status) {
+  if (status == NO_ERROR) return;
+  wchar_t text[128];
+  wsprintfW(text, L"chrome++ mini: %s failed: %ld\n", what,
+            static_cast<long>(status));
+  OutputDebugStringW(text);
+}
+
+// ============================================================
+// Config — read chrome++.ini once, at start of the browser process.
+// Hooks must never read the ini themselves (they run on every call).
+// GetConfig() is first called from Loader(), before any hook is attached.
+// Mirrors upstream config.cc.
+// ============================================================
+struct Config {
+  std::wstring command_line;
+  std::wstring policy_key;
+  std::optional<std::wstring> user_data_dir;
+  std::optional<std::wstring> disk_cache_dir;
+  bool win32k = false;
+  bool ignore_policies = false;
+};
+
+// "none" -> no switch is passed (browser default); blank or missing ->
+// `..\<dir_type>` next to the app dir; otherwise env vars and %app% expand.
+static std::optional<std::wstring> LoadDirPath(const wchar_t* dir_type,
+                                               const wchar_t* key) {
+  const std::wstring default_path =
+      GetAbsolutePath(GetAppDir() + L"\\..\\" + dir_type);
+  std::wstring value = GetIniString(L"general", key, default_path.c_str());
+  if (lstrcmpiW(value.c_str(), L"none") == 0) return std::nullopt;
+  if (value.empty()) value = default_path;
+  std::wstring expanded = ExpandEnvironmentPath(value);
+  ReplaceStringInPlace(expanded, L"%app%", GetAppDir());
+  return GetAbsolutePath(expanded);
+}
+
+static Config LoadConfig() {
+  Config c;
+  c.command_line = GetIniString(L"general", L"command_line");
+  c.policy_key = GetIniString(L"general", L"policy_key");
+  c.user_data_dir = LoadDirPath(L"Data", L"data_dir");
+  c.disk_cache_dir = LoadDirPath(L"Cache", L"cache_dir");
+  c.win32k = GetIniInt(L"general", L"win32k", 0) != 0;
+  c.ignore_policies = GetIniInt(L"general", L"ignore_policies", 0) != 0;
+  return c;
+}
+
+static const Config& GetConfig() {
+  static const Config config = LoadConfig();
+  return config;
 }
 
 // ============================================================
@@ -167,7 +287,7 @@ static BOOL WINAPI MyUpdateProcThreadAttribute(
       cbSize >= sizeof(DWORD64)) {
     PDWORD64 policy = static_cast<PDWORD64>(lpValue);
     policy[0] &= ~kBlockNonMicrosoftBinariesAlwaysOn;
-    if (GetPrivateProfileIntW(L"general", L"win32k", 0, GetIniPath().c_str()))
+    if (GetConfig().win32k)
       policy[0] &= ~kWin32kSystemCallDisableAlwaysOn;
   }
   return RawUpdateProcThreadAttribute(lpAttributeList, dwFlags, Attribute,
@@ -232,7 +352,7 @@ static void MakeGreen() {
                reinterpret_cast<void*>(MyCryptProtectData));
   DetourAttach(reinterpret_cast<LPVOID*>(&RawCryptUnprotectData),
                reinterpret_cast<void*>(MyCryptUnprotectData));
-  DetourTransactionCommit();
+  LogDetourStatus(L"MakeGreen", DetourTransactionCommit());
 }
 
 // ============================================================
@@ -595,7 +715,7 @@ static void SetAppId() {
                reinterpret_cast<void*>(MySHGetPropertyStoreForWindow));
   DetourAttach(reinterpret_cast<LPVOID*>(&RawCoCreateInstance),
                reinterpret_cast<void*>(MyCoCreateInstance));
-  DetourTransactionCommit();
+  LogDetourStatus(L"SetAppId", DetourTransactionCommit());
 }
 
 // ============================================================
@@ -603,14 +723,30 @@ static void SetAppId() {
 // ============================================================
 static auto RawRegOpenKeyExW = RegOpenKeyExW;
 
+// Vendor policy path prefixes we intercept. This is the ONE place to edit to
+// support another browser: both `ignore_policies` and `policy_key` use it.
+// To find a browser's prefix, run Process Monitor (filter: Process Name is
+// <browser>.exe, Path contains \Policies\) and copy the path up to the
+// vendor/product name. Prefix matching, so `Policies\Chromium` also covers
+// `Policies\Chromium\Recommended`.
+static const wchar_t* const kPolicyPatterns[] = {
+    L"Policies\\Google\\Chrome",
+    L"Policies\\Microsoft\\Edge",
+    L"Policies\\Chromium",
+    L"Policies\\BraveSoftware\\Brave",
+    L"Policies\\CocCoc",
+    L"Policies\\CatsxpSoftware\\Catsxp",
+    L"Policies\\Helium",
+    L"Policies\\Vivaldi",
+    L"Policies\\YandexBrowser",
+};
+
 static bool IsPolicyKey(LPCWSTR lpSubKey) {
   if (!lpSubKey) return false;
-  return StrStrIW(lpSubKey, L"Policies\\Google\\Chrome") ||
-         StrStrIW(lpSubKey, L"Policies\\Microsoft\\Edge") ||
-         StrStrIW(lpSubKey, L"Policies\\Chromium") ||
-         StrStrIW(lpSubKey, L"Policies\\BraveSoftware\\Brave") ||
-         StrStrIW(lpSubKey, L"Policies\\CocCoc") ||
-         StrStrIW(lpSubKey, L"Policies\\CatsxpSoftware\\Catsxp");
+  for (const wchar_t* pattern : kPolicyPatterns) {
+    if (StrStrIW(lpSubKey, pattern)) return true;
+  }
+  return false;
 }
 
 // ============================================================
@@ -619,8 +755,20 @@ static bool IsPolicyKey(LPCWSTR lpSubKey) {
 // Read the running Chrome version from chrome.dll's embedded VS_FIXEDFILEINFO.
 // Used to spoof the "pv" registry value so Chrome's InstalledVersionPoller
 // sees installed == running and clears the false "out of date" prompt.
+//
+// The module holding the version resource is looked up by name: chrome.dll on
+// Chrome-family browsers, msedge.dll on Edge (name not verified), and as a
+// last resort the running exe itself. A missing module is harmless: the
+// lookup returns null, the answer stays empty and `pv` is left untouched.
+static HMODULE FindBrowserModule() {
+  for (const wchar_t* name : {L"chrome.dll", L"msedge.dll"}) {
+    if (HMODULE module = GetModuleHandleW(name)) return module;
+  }
+  return GetModuleHandleW(nullptr);
+}
+
 static std::wstring ComputeRunningChromeVersion() {
-  HMODULE chrome_dll = GetModuleHandleW(L"chrome.dll");
+  HMODULE chrome_dll = FindBrowserModule();
   if (!chrome_dll) return {};
   HRSRC resource = FindResourceW(chrome_dll, MAKEINTRESOURCEW(VS_VERSION_INFO),
                                  RT_VERSION);
@@ -645,31 +793,45 @@ static std::wstring ComputeRunningChromeVersion() {
   return {};
 }
 
+// The first `pv` read can arrive before chrome.dll is loaded, so retry until
+// it resolves rather than caching an empty result. Locked because registry
+// reads arrive from several threads.
 static std::wstring RunningChromeVersion() {
+  static std::mutex mutex;
   static std::wstring cached;
+  std::lock_guard<std::mutex> lock(mutex);
   if (cached.empty()) cached = ComputeRunningChromeVersion();
   return cached;
 }
 
-// Vendor policy path prefixes we intercept.
-static const wchar_t* const kPolicyPatterns[] = {
-    L"Policies\\Google\\Chrome",
-    L"Policies\\Microsoft\\Edge",
-    L"Policies\\Chromium",
-    L"Policies\\BraveSoftware\\Brave",
-    L"Policies\\CocCoc",
-    L"Policies\\CatsxpSoftware\\Catsxp",
-};
+static LSTATUS AnswerString(const std::wstring& value, LPDWORD type,
+                            LPBYTE data, LPDWORD data_size) {
+  const DWORD size = static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t));
+  if (type) *type = REG_SZ;
+  if (!data) {
+    // Size probe: report the bytes needed, including the null terminator.
+    if (data_size) *data_size = size;
+    return ERROR_SUCCESS;
+  }
+  if (!data_size) return ERROR_INVALID_PARAMETER;
+  if (*data_size < size) {
+    *data_size = size;
+    return ERROR_MORE_DATA;
+  }
+  std::memcpy(data, value.c_str(), size);
+  *data_size = size;
+  return ERROR_SUCCESS;
+}
 
-// Reads general.policy_key from chrome++.ini. When non-empty, policy
+// general.policy_key (cached in Config). When non-empty, policy
 // registry reads for THIS portable instance are redirected from the shared
 // vendor key (e.g. Policies\Microsoft\Edge) to an isolated sibling key
 // (e.g. Policies\Microsoft\Edge_<policy_key>). This lets multiple portable
 // installs (different Edge/Chrome versions) each point at their own
 // private set of "regedit" policies without colliding on the one shared
 // key Windows normally uses.
-static std::wstring GetPolicyKeySuffix() {
-  return GetIniString(L"general", L"policy_key");
+static const std::wstring& GetPolicyKeySuffix() {
+  return GetConfig().policy_key;
 }
 
 // Rewrites lpSubKey so the matched vendor policy pattern gets `_<suffix>`
@@ -694,10 +856,10 @@ static LSTATUS APIENTRY MyRegOpenKeyExW(HKEY hKey, LPCWSTR lpSubKey,
                                          PHKEY phkResult) {
   if ((hKey == HKEY_LOCAL_MACHINE || hKey == HKEY_CURRENT_USER) &&
       IsPolicyKey(lpSubKey)) {
-    if (GetIniString(L"general", L"ignore_policies") == L"1")
+    if (GetConfig().ignore_policies)
       return ERROR_FILE_NOT_FOUND;
 
-    const std::wstring suffix = GetPolicyKeySuffix();
+    const std::wstring& suffix = GetPolicyKeySuffix();
     if (!suffix.empty()) {
       const std::wstring redirected = RedirectPolicySubKey(lpSubKey, suffix);
       return RawRegOpenKeyExW(hKey, redirected.c_str(), ulOptions,
@@ -716,21 +878,8 @@ static LSTATUS APIENTRY MyRegQueryValueExW(HKEY hKey, LPCWSTR lpValueName,
                                             LPBYTE lpData, LPDWORD lpcbData) {
   if (lpValueName && lstrcmpiW(lpValueName, L"pv") == 0) {
     const std::wstring version = RunningChromeVersion();
-    if (!version.empty()) {
-      const DWORD size =
-          static_cast<DWORD>((version.size() + 1) * sizeof(wchar_t));
-      if (lpType) *lpType = REG_SZ;
-      if (!lpData) {
-        if (lpcbData) *lpcbData = size;
-        return ERROR_SUCCESS;
-      }
-      if (lpcbData) {
-        if (*lpcbData < size) { *lpcbData = size; return ERROR_MORE_DATA; }
-        std::memcpy(lpData, version.c_str(), size);
-        *lpcbData = size;
-        return ERROR_SUCCESS;
-      }
-    }
+    if (!version.empty())
+      return AnswerString(version, lpType, lpData, lpcbData);
   }
   return RawRegQueryValueExW(hKey, lpValueName, lpReserved, lpType, lpData,
                               lpcbData);
@@ -739,6 +888,17 @@ static LSTATUS APIENTRY MyRegQueryValueExW(HKEY hKey, LPCWSTR lpValueName,
 // Separate raw pointer so this hook is fully independent of IgnorePolicies.
 static auto RawRegOpenKeyExW_Upgrade = RegOpenKeyExW;
 
+// The "installed version" probe opens a `Clients` key under the updater's
+// registry path before reading `pv`: Google\Update for Chrome, and
+// Microsoft\EdgeUpdate for Edge (seen in Process Monitor as an HKLM
+// WOW6432Node open of EdgeUpdate\Clients\{GUID} -> NAME NOT FOUND). The GUID
+// differs per channel, so match on the updater path only. The trailing
+// separator keeps this off the sibling `ClientState` key.
+static bool IsUpdateClientsKey(LPCWSTR sub_key) {
+  return StrStrIW(sub_key, L"Google\\Update\\Clients\\") ||
+         StrStrIW(sub_key, L"EdgeUpdate\\Clients\\");
+}
+
 static LSTATUS APIENTRY MyRegOpenKeyExW_Upgrade(HKEY hKey, LPCWSTR lpSubKey,
                                                  DWORD ulOptions,
                                                  REGSAM samDesired,
@@ -746,7 +906,7 @@ static LSTATUS APIENTRY MyRegOpenKeyExW_Upgrade(HKEY hKey, LPCWSTR lpSubKey,
   const LSTATUS result =
       RawRegOpenKeyExW_Upgrade(hKey, lpSubKey, ulOptions, samDesired, phkResult);
   if (result != ERROR_SUCCESS && phkResult && lpSubKey &&
-      StrStrIW(lpSubKey, L"Google\\Update\\Clients\\")) {
+      IsUpdateClientsKey(lpSubKey)) {
     if (RawRegOpenKeyExW_Upgrade(hKey, L"", 0, samDesired, phkResult) ==
         ERROR_SUCCESS) {
       return ERROR_SUCCESS;
@@ -758,14 +918,14 @@ static LSTATUS APIENTRY MyRegOpenKeyExW_Upgrade(HKEY hKey, LPCWSTR lpSubKey,
 }
 
 static void IgnorePolicies() {
-  const bool ignore = GetIniString(L"general", L"ignore_policies") == L"1";
+  const bool ignore = GetConfig().ignore_policies;
   const bool redirect = !GetPolicyKeySuffix().empty();
   if (!ignore && !redirect) return;
   DetourTransactionBegin();
   DetourUpdateThread(GetCurrentThread());
   DetourAttach(reinterpret_cast<LPVOID*>(&RawRegOpenKeyExW),
                reinterpret_cast<void*>(MyRegOpenKeyExW));
-  DetourTransactionCommit();
+  LogDetourStatus(L"IgnorePolicies", DetourTransactionCommit());
 }
 
 static void SuppressFalseUpgradeNotification() {
@@ -775,11 +935,12 @@ static void SuppressFalseUpgradeNotification() {
                reinterpret_cast<void*>(MyRegOpenKeyExW_Upgrade));
   DetourAttach(reinterpret_cast<LPVOID*>(&RawRegQueryValueExW),
                reinterpret_cast<void*>(MyRegQueryValueExW));
-  DetourTransactionCommit();
+  LogDetourStatus(L"SuppressFalseUpgradeNotification",
+                  DetourTransactionCommit());
 }
 
 // ============================================================
-// Command-line builder — mirrors portable.cc logic
+// Command-line builder — mirrors upstream portable.cc
 // ============================================================
 static bool IsWhitespaceChar(wchar_t ch) {
   return ch == L' ' || ch == L'\t' || ch == L'\n' || ch == L'\r';
@@ -788,7 +949,7 @@ static bool IsWhitespaceChar(wchar_t ch) {
 // Finds `flag` as a whole "word" in `command_line` (bounded by whitespace or
 // string edges), so "--foo" doesn't spuriously match inside "--foobar".
 static size_t FindStandaloneSwitch(std::wstring_view command_line,
-                                    std::wstring_view flag) {
+                                   std::wstring_view flag) {
   size_t pos = command_line.find(flag);
   while (pos != std::wstring_view::npos) {
     const bool at_start = pos == 0 || IsWhitespaceChar(command_line[pos - 1]);
@@ -805,12 +966,31 @@ static void TrimTrailingWhitespace(std::wstring& text) {
   while (!text.empty() && IsWhitespaceChar(text.back())) text.pop_back();
 }
 
+// Splits the `command_line=` ini value into switches at each " --", so a
+// value with spaces (--user-agent=Mozilla/5.0 (Windows NT 10.0)) needs no
+// quoting.
+static std::vector<std::wstring> ParseConfiguredArgs(std::wstring_view args) {
+  std::vector<std::wstring> result;
+  while (true) {
+    const size_t arg_start = args.find(L"--");
+    if (arg_start == std::wstring_view::npos) break;
+    args.remove_prefix(arg_start);
+    const size_t arg_end = args.find(L" --", 1);
+    if (arg_end == std::wstring_view::npos) {
+      result.emplace_back(args);
+      break;
+    }
+    result.emplace_back(args.substr(0, arg_end));
+    args.remove_prefix(arg_end + 1);
+  }
+  return result;
+}
+
 // The `--single-argument` switch is used by the Windows Shell for file
 // associations. CommandLineToArgvW can mis-split the argument that follows
 // it (typically a file path with spaces), so split it out here: the part
 // before the switch gets parsed/modified as usual, while the switch and its
-// entire trailing argument are appended verbatim at the very end. Mirrors
-// portable.cc's SplitSingleArgumentSwitch (fix for chrome_plus issue #181).
+// entire trailing argument are appended verbatim at the very end.
 static std::pair<std::wstring, std::wstring> SplitSingleArgumentSwitch(
     const std::wstring& command_line) {
   constexpr std::wstring_view kSingleArgument = L"--single-argument";
@@ -823,10 +1003,23 @@ static std::pair<std::wstring, std::wstring> SplitSingleArgumentSwitch(
   return {std::move(prefix), std::move(suffix)};
 }
 
+// Parses a command line into arguments, skipping the executable name.
+static std::vector<std::wstring> ParseCommandLineArgs(
+    const std::wstring& command_line) {
+  std::vector<std::wstring> args;
+  if (command_line.empty()) return args;
+  int argc = 0;
+  LPWSTR* argv = CommandLineToArgvW(command_line.c_str(), &argc);
+  if (!argv) return args;
+  args.reserve(argc > 0 ? static_cast<size_t>(argc) + 15 : 15);
+  for (int i = 1; i < argc; ++i) args.emplace_back(argv[i]);
+  LocalFree(argv);
+  return args;
+}
+
 // Separates arguments before and after a lone "--" sentinel. Everything
 // after it is positional (e.g. a URL) and must be preserved verbatim at the
 // end of the final command line, not merged with --disable-features / etc.
-// Mirrors portable.cc's SeparateSentinelArgs.
 static std::pair<std::vector<std::wstring>, std::vector<std::wstring>>
 SeparateSentinelArgs(std::vector<std::wstring> args) {
   size_t sentinel = args.size();
@@ -840,35 +1033,40 @@ SeparateSentinelArgs(std::vector<std::wstring> args) {
   return {std::move(args), std::move(trailing)};
 }
 
+// Value of the first switch called `name` in `param`: empty for a switch
+// without one, nullopt when absent. A URL or path in `param` can contain any
+// text, so only arguments Chrome reads as switches count (mirrors upstream
+// GetSwitchValue; replaces the old wcsstr() lookups, which a URL containing
+// "-type=" or "--portable" would fool).
+static std::optional<std::wstring> GetSwitchValue(LPCWSTR param,
+                                                  std::wstring_view name) {
+  auto [command_line, suffix] =
+      SplitSingleArgumentSwitch(std::wstring(param ? param : L""));
+  auto [main_args, trailing_args] =
+      SeparateSentinelArgs(ParseCommandLineArgs(command_line));
+  for (const std::wstring_view arg : main_args) {
+    if (arg == name) return std::wstring();
+    if (arg.starts_with(name) && arg[name.size()] == L'=')
+      return std::wstring(arg.substr(name.size() + 1));
+  }
+  return std::nullopt;
+}
+
 static std::wstring GetCommand(LPWSTR param) {
+  const Config& config = GetConfig();
+
   // Split off any "--single-argument <path>" tail before touching the rest.
   auto [command_line, single_arg_suffix] =
-      SplitSingleArgumentSwitch(param ? param : L"");
-
-  int argc = 0;
-  LPWSTR* argv = CommandLineToArgvW(command_line.c_str(), &argc);
-
-  std::vector<std::wstring> raw_args;
-  raw_args.reserve(argc + 16);
-  // skip argv[0] (exe path)
-  for (int i = 1; i < argc; ++i)
-    raw_args.emplace_back(argv[i]);
-  if (argv) LocalFree(argv);
+      SplitSingleArgumentSwitch(std::wstring(param ? param : L""));
 
   // Split off anything after a lone "--" sentinel; it must stay positional
   // and untouched at the end of the final command line.
-  auto [args, trailing_args] = SeparateSentinelArgs(std::move(raw_args));
+  auto [args, trailing_args] =
+      SeparateSentinelArgs(ParseCommandLineArgs(command_line));
 
   // Append args from ini command_line=
-  std::wstring extra = GetIniString(L"general", L"command_line");
-  if (!extra.empty()) {
-    std::wstring fake = L"x " + extra;
-    int eargc = 0;
-    LPWSTR* eargv = CommandLineToArgvW(fake.c_str(), &eargc);
-    for (int i = 1; i < eargc; ++i)
-      args.emplace_back(eargv[i]);
-    if (eargv) LocalFree(eargv);
-  }
+  for (auto& extra : ParseConfiguredArgs(config.command_line))
+    args.push_back(std::move(extra));
 
   args.emplace_back(L"--portable");
 
@@ -898,6 +1096,8 @@ static std::wstring GetCommand(LPWSTR param) {
   // chrome_plus, which leaves it enabled) so the "build is outdated, please
   // relaunch" prompt never shows on portable installs that can't
   // self-update — intentional for this fork, not a bug.
+  // WinSboxNoFakeGdiInit is force-disabled so the injected version.dll can
+  // load inside sandboxed sub-processes.
   if (!combined_disable.empty()) combined_disable += L',';
   combined_disable += L"OutdatedBuildDetector,WinSboxNoFakeGdiInit";
   final_args.emplace_back(L"--disable-features=" + combined_disable);
@@ -905,14 +1105,10 @@ static std::wstring GetCommand(LPWSTR param) {
   if (!combined_enable.empty())
     final_args.emplace_back(L"--enable-features=" + combined_enable);
 
-  if (!has_user_data) {
-    std::wstring d = GetIniString(L"general", L"data_dir");
-    if (!d.empty()) final_args.emplace_back(L"--user-data-dir=" + ExpandPath(d));
-  }
-  if (!has_disk_cache) {
-    std::wstring c = GetIniString(L"general", L"cache_dir");
-    if (!c.empty()) final_args.emplace_back(L"--disk-cache-dir=" + ExpandPath(c));
-  }
+  if (!has_user_data && config.user_data_dir)
+    final_args.emplace_back(L"--user-data-dir=" + *config.user_data_dir);
+  if (!has_disk_cache && config.disk_cache_dir)
+    final_args.emplace_back(L"--disk-cache-dir=" + *config.disk_cache_dir);
 
   // Re-attach the "--" sentinel and anything positional after it, verbatim.
   for (auto& t : trailing_args) final_args.push_back(std::move(t));
@@ -920,7 +1116,7 @@ static std::wstring GetCommand(LPWSTR param) {
   std::wstring result;
   for (auto& a : final_args) {
     if (!result.empty()) result += L' ';
-    result += QuoteIfNeeded(a);
+    result += QuoteSpaceIfNeeded(a);
   }
 
   // Re-attach the "--single-argument <path>" tail, verbatim, at the very end.
@@ -931,6 +1127,38 @@ static std::wstring GetCommand(LPWSTR param) {
   return result;
 }
 
+// Relaunches the browser with portable arguments. Exits this process on
+// success. On failure it returns, and the caller must run the stock browser
+// WITHOUT any hook: attaching the DPAPI hooks to a profile that has no
+// --user-data-dir would write that profile's secrets unencrypted.
+static void Portable(LPWSTR param) {
+  const std::wstring path = GetExePath();
+  if (path.empty()) return;
+
+  const std::wstring args = GetCommand(param);
+  std::wstring cmdline = QuoteSpaceIfNeeded(path);
+  if (!args.empty()) {
+    cmdline += L' ';
+    cmdline += args;
+  }
+  std::vector<wchar_t> buf(cmdline.begin(), cmdline.end());
+  buf.push_back(L'\0');
+
+  STARTUPINFOW si{ .cb = sizeof(si), .dwFlags = STARTF_USESHOWWINDOW,
+                   .wShowWindow = SW_SHOWNORMAL };
+  PROCESS_INFORMATION pi{};
+  // CreateProcessW rather than ShellExecuteExW: this runs before Chromium's
+  // entry point, and loading shell32 into that half-initialised process has
+  // crashed upstream (chrome_plus issue #252).
+  if (CreateProcessW(path.c_str(), buf.data(), nullptr, nullptr, FALSE, 0,
+                     nullptr, GetAppDir().c_str(), &si, &pi)) {
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    ExitProcess(0);
+  }
+  OutputDebugStringW(L"chrome++ mini: relaunch with portable args failed\n");
+}
+
 // ============================================================
 // Entry point hook — mirrors chrome++.cc / portable.cc
 // ============================================================
@@ -939,38 +1167,26 @@ static Startup ExeMain = nullptr;
 
 static int Loader() {
   LPWSTR param = GetCommandLineW();
-  if (!wcsstr(param, L"-type=")) {
-    if (!wcsstr(param, L"--portable")) {
-      // First launch: relaunch with portable args
-      wchar_t exe_path[MAX_PATH];
-      GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
-
-      std::wstring args     = GetCommand(param);
-      std::wstring cmdline  = QuoteIfNeeded(exe_path);
-      if (!args.empty()) { cmdline += L' '; cmdline += args; }
-
-      std::vector<wchar_t> buf(cmdline.begin(), cmdline.end());
-      buf.push_back(L'\0');
-
-      std::wstring app_dir = GetAppDir();
-      STARTUPINFOW si{ .cb = sizeof(si), .dwFlags = STARTF_USESHOWWINDOW,
-                       .wShowWindow = SW_SHOWNORMAL };
-      PROCESS_INFORMATION pi{};
-      if (CreateProcessW(exe_path, buf.data(), nullptr, nullptr, FALSE, 0,
-                         nullptr, app_dir.c_str(), &si, &pi)) {
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-        ExitProcess(0);
-      }
+  // A switch without a value also means the browser (`GetProcessType` in
+  // chrome/install_static/install_util.cc).
+  const std::wstring process_type =
+      GetSwitchValue(param, L"--type").value_or(L"");
+  if (process_type.empty()) {
+    // Read chrome++.ini once, before any hook is attached.
+    GetConfig();
+    if (!GetSwitchValue(param, L"--portable").has_value()) {
+      // First launch: relaunch with portable args. Returns only on failure,
+      // in which case the stock browser runs with no hooks at all.
+      Portable(param);
+    } else {
+      // Second launch (--portable present): this is the ChromePlus()
+      // equivalent — runs once, in the main browser process only, never in a
+      // renderer/GPU/utility/crashpad-handler process.
+      SetAppId();
+      MakeGreen();
+      IgnorePolicies();
+      SuppressFalseUpgradeNotification();
     }
-    // Second launch (--portable present): run normally.
-    // This is the ChromePlus()-equivalent path — everything here runs
-    // exactly once, in the main browser process only, never in a
-    // renderer/GPU/utility/crashpad-handler process.
-    SetAppId();
-    MakeGreen();
-    IgnorePolicies();
-    SuppressFalseUpgradeNotification();
   }
   return ExeMain();
 }
@@ -985,7 +1201,7 @@ static void InstallLoader() {
   DetourUpdateThread(GetCurrentThread());
   DetourAttach(reinterpret_cast<LPVOID*>(&ExeMain),
                reinterpret_cast<void*>(Loader));
-  DetourTransactionCommit();
+  LogDetourStatus(L"InstallLoader", DetourTransactionCommit());
 }
 
 // ============================================================
@@ -993,8 +1209,10 @@ static void InstallLoader() {
 // ============================================================
 static void LoadSysDll(HINSTANCE hModule) {
   wchar_t sys_dir[MAX_PATH];
-  GetSystemDirectoryW(sys_dir, MAX_PATH);
-  std::wstring dll_path = std::wstring(sys_dir) + L"\\version.dll";
+  const UINT sys_dir_length = GetSystemDirectoryW(sys_dir, MAX_PATH);
+  if (sys_dir_length == 0 || sys_dir_length >= MAX_PATH) return;
+  const std::wstring dll_path =
+      std::wstring(sys_dir, sys_dir_length) + L"\\version.dll";
 
   HINSTANCE real = LoadLibraryW(dll_path.c_str());
   if (!real) return;
