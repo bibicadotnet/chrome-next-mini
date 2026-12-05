@@ -7,9 +7,11 @@
 #include <shobjidl.h>
 #include <intrin.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstring>
+#include <cwctype>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -18,6 +20,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -210,7 +213,7 @@ struct Config {
   std::wstring policy_key;
   std::optional<std::wstring> user_data_dir;
   std::optional<std::wstring> disk_cache_dir;
-  bool win32k = false;
+  std::optional<std::wstring> extensions_dir;
   bool ignore_policies = false;
 };
 
@@ -234,7 +237,7 @@ static Config LoadConfig() {
   c.policy_key = GetIniString(L"general", L"policy_key");
   c.user_data_dir = LoadDirPath(L"Data", L"data_dir");
   c.disk_cache_dir = LoadDirPath(L"Cache", L"cache_dir");
-  c.win32k = GetIniInt(L"general", L"win32k", 0) != 0;
+  c.extensions_dir = LoadDirPath(L"Extensions", L"extensions_dir");
   c.ignore_policies = GetIniInt(L"general", L"ignore_policies", 0) != 0;
   return c;
 }
@@ -287,8 +290,13 @@ static BOOL WINAPI MyUpdateProcThreadAttribute(
       cbSize >= sizeof(DWORD64)) {
     PDWORD64 policy = static_cast<PDWORD64>(lpValue);
     policy[0] &= ~kBlockNonMicrosoftBinariesAlwaysOn;
-    if (GetConfig().win32k)
-      policy[0] &= ~kWin32kSystemCallDisableAlwaysOn;
+    // Always lifted, unconditionally: without it, some machines fail to
+    // start at all (STATUS_DLL_INIT_FAILED) because this DLL depends on
+    // user32 in sandboxed child processes. This is one more sandbox layer
+    // traded away on top of the ones the portable patch already removes
+    // (unsigned DLL, DPAPI bypass) -- not configurable, since there's no
+    // real benefit to keeping it conditional once that trade is accepted.
+    policy[0] &= ~kWin32kSystemCallDisableAlwaysOn;
   }
   return RawUpdateProcThreadAttribute(lpAttributeList, dwFlags, Attribute,
                                       lpValue, cbSize, lpPreviousValue,
@@ -338,6 +346,430 @@ static BOOL WINAPI MyCryptUnprotectData(
 // spawn made by whichever process it runs in, so it must stay scoped to
 // the single browser process that actually spawns children on behalf of
 // the user.
+// ============================================================
+
+// ============================================================
+// Portable extension IDs (key injection)
+//
+// An unpacked extension (loaded via --load-extension) that has no "key"
+// field in its manifest.json gets an ID derived from the hash of its
+// absolute disk path (crx_file::id_util::GenerateIdForPath). That path
+// differs machine to machine (drive letter, parent folder name), so the
+// extension's ID, stored data and pinned-to-toolbar state are lost whenever
+// the portable folder is moved. Adding a "key" (base64 DER
+// SubjectPublicKeyInfo of an RSA public key) makes the ID depend on that
+// key instead, which stays constant.
+//
+// Rather than editing the user's manifest.json on disk (which an extension
+// update can silently overwrite, dropping the key again), the key is kept
+// in a sidecar file next to the manifest and injected into the content the
+// browser reads at startup, via hooks on CreateFileW/GetFileSizeEx/
+// ReadFile/CloseHandle. The real manifest.json is never modified.
+//
+// NOT independently verified on real Windows/Edge: the RSA key generation
+// and DER encoding below are expected to match what
+// `openssl pkey -pubout -outform DER` produces, and the read-hook trio is
+// expected to look consistent to the browser's JSON parser, but neither has
+// been exercised on a live build. Verify before relying on it: load a test
+// extension, confirm chrome://extensions shows a valid 32-char id, then
+// move/rename the portable folder and confirm the id does not change.
+// ============================================================
+
+namespace ext_portable {
+
+constexpr const wchar_t* kSidecarName = L".mini-key";
+constexpr const wchar_t* kManifestName = L"manifest.json";
+constexpr int kMaxScanDepth = 8;
+constexpr DWORD kMaxManifestBytes = 4 * 1024 * 1024;  // sanity cap
+
+struct ManagedExtension {
+  std::wstring dir;    // absolute, backslash-terminated, lowercase for
+                        // comparison purposes only (kept separately)
+  std::wstring dir_lc;  // lowercased copy used for matching
+  std::string key_b64;  // base64 DER SubjectPublicKeyInfo
+};
+
+static std::vector<ManagedExtension> g_managed;  // built once at startup,
+                                                  // read-only afterward
+
+// Every extension directory found under extensions_dir, whether or not it
+// already has its own "key" -- used to build --load-extension. A SUBSET of
+// these (the ones without a key) also end up in g_managed, for the
+// manifest-read hooks. An extension that already ships its own key still
+// needs to be auto-loaded; it just doesn't need its manifest.json faked.
+static std::vector<std::wstring> g_load_dirs;
+
+static std::wstring ToLowerCopy(const std::wstring& s) {
+  std::wstring out = s;
+  for (wchar_t& c : out) c = static_cast<wchar_t>(::towlower(c));
+  return out;
+}
+
+// Reads a whole file via the plain Win32 API (not the hooked one) into a
+// byte buffer. Returns false on any failure. Caps size to avoid surprises
+// on an unexpectedly huge file.
+static bool ReadWholeFile(const std::wstring& path, std::vector<uint8_t>* out) {
+  HANDLE h = ::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                            nullptr);
+  if (h == INVALID_HANDLE_VALUE) return false;
+  LARGE_INTEGER size{};
+  bool ok = ::GetFileSizeEx(h, &size) && size.QuadPart >= 0 &&
+            static_cast<ULONGLONG>(size.QuadPart) <= kMaxManifestBytes;
+  if (ok) {
+    out->resize(static_cast<size_t>(size.QuadPart));
+    DWORD read = 0;
+    ok = out->empty() ||
+         (::ReadFile(h, out->data(), static_cast<DWORD>(out->size()), &read,
+                      nullptr) &&
+          read == out->size());
+  }
+  ::CloseHandle(h);
+  return ok;
+}
+
+// `disposition` is CREATE_NEW for the sidecar key (see LoadOrCreateKey: must
+// fail, atomically, if another process already created it -- a plain
+// check-then-write has a race window between the two steps) and
+// CREATE_ALWAYS for anything else that just needs "write this, clobbering
+// whatever was there".
+static bool WriteWholeFile(const std::wstring& path,
+                           const std::string& content,
+                           DWORD disposition = CREATE_ALWAYS) {
+  HANDLE h = ::CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
+                            disposition, FILE_ATTRIBUTE_HIDDEN, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return false;
+  DWORD written = 0;
+  bool ok = ::WriteFile(h, content.data(), static_cast<DWORD>(content.size()),
+                         &written, nullptr) &&
+            written == content.size();
+  ::CloseHandle(h);
+  return ok;
+}
+
+// True if the raw manifest bytes already contain a "key" field. A plain
+// substring search is enough here: we only need to avoid clobbering an
+// extension that ships its own key, not fully parse the JSON.
+static bool ManifestHasKey(const std::vector<uint8_t>& bytes) {
+  std::string_view sv(reinterpret_cast<const char*>(bytes.data()),
+                       bytes.size());
+  return sv.find("\"key\"") != std::string_view::npos;
+}
+
+// Generates an RSA-2048 key pair with CNG/CryptoAPI and returns the base64
+// of the DER-encoded SubjectPublicKeyInfo -- the same format
+// `openssl pkey -pubout -outform DER | base64` produces, and what
+// Chromium expects in manifest.json's "key" field.
+static bool GeneratePublicKeyBase64(std::string* out_b64) {
+  HCRYPTPROV prov = 0;
+  if (!::CryptAcquireContextW(&prov, nullptr, nullptr, PROV_RSA_AES,
+                               CRYPT_VERIFYCONTEXT)) {
+    return false;
+  }
+  HCRYPTKEY key = 0;
+  bool ok = ::CryptGenKey(prov, AT_SIGNATURE, (2048 << 16) | CRYPT_EXPORTABLE,
+                           &key) != FALSE;
+  std::vector<uint8_t> info_buf;
+  CERT_PUBLIC_KEY_INFO* info = nullptr;
+  if (ok) {
+    DWORD info_size = 0;
+    ok = ::CryptExportPublicKeyInfo(prov, AT_SIGNATURE, X509_ASN_ENCODING,
+                                     nullptr, &info_size) != FALSE;
+    if (ok) {
+      info_buf.resize(info_size);
+      info = reinterpret_cast<CERT_PUBLIC_KEY_INFO*>(info_buf.data());
+      ok = ::CryptExportPublicKeyInfo(prov, AT_SIGNATURE, X509_ASN_ENCODING,
+                                       info, &info_size) != FALSE;
+    }
+  }
+  std::vector<uint8_t> der_buf;
+  if (ok) {
+    DWORD der_size = 0;
+    ok = ::CryptEncodeObjectEx(X509_ASN_ENCODING, X509_PUBLIC_KEY_INFO, info,
+                                0, nullptr, nullptr, &der_size) != FALSE;
+    if (ok) {
+      der_buf.resize(der_size);
+      ok = ::CryptEncodeObjectEx(X509_ASN_ENCODING, X509_PUBLIC_KEY_INFO,
+                                  info, 0, nullptr, der_buf.data(),
+                                  &der_size) != FALSE;
+      der_buf.resize(der_size);
+    }
+  }
+  if (ok) {
+    DWORD b64_len = 0;
+    ::CryptBinaryToStringA(der_buf.data(), static_cast<DWORD>(der_buf.size()),
+                            CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF,
+                            nullptr, &b64_len);
+    out_b64->resize(b64_len ? b64_len - 1 : 0);  // -1: API counts the NUL
+    ok = b64_len == 0 ||
+         ::CryptBinaryToStringA(
+             der_buf.data(), static_cast<DWORD>(der_buf.size()),
+             CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, out_b64->data(),
+             &b64_len) != FALSE;
+  }
+  if (key) ::CryptDestroyKey(key);
+  ::CryptReleaseContext(prov, 0);
+  return ok;
+}
+
+// Loads or creates the sidecar key for one extension directory. Returns
+// false (and leaves the extension unmanaged) if neither a usable sidecar
+// nor a freshly generated key could be produced.
+static std::string TrimTrailingWhitespace(std::string s) {
+  while (!s.empty() &&
+         (s.back() == '\n' || s.back() == '\r' || s.back() == ' '))
+    s.pop_back();
+  return s;
+}
+
+static bool LoadOrCreateKey(const std::wstring& dir, std::string* key_b64) {
+  const std::wstring sidecar = dir + L"\\" + kSidecarName;
+  std::vector<uint8_t> existing;
+  if (ReadWholeFile(sidecar, &existing) && !existing.empty()) {
+    std::string s = TrimTrailingWhitespace(std::string(
+        reinterpret_cast<const char*>(existing.data()), existing.size()));
+    if (!s.empty()) {
+      *key_b64 = std::move(s);
+      return true;
+    }
+  }
+  if (!GeneratePublicKeyBase64(key_b64)) return false;
+  // CREATE_NEW: atomically fails if another process (a second browser
+  // instance launched at nearly the same moment, before either has written
+  // the sidecar yet) won this race first. A plain exists-check beforehand
+  // can't catch that -- the check and the write are two separate calls,
+  // and nothing stops another process from writing in between them.
+  if (WriteWholeFile(sidecar, *key_b64, CREATE_NEW)) return true;
+  if (::GetLastError() == ERROR_FILE_EXISTS) {
+    // Lost the race: fall back to whatever the winner actually persisted,
+    // so this process ends up using the same key as every future launch
+    // will load from disk, instead of a different one that only this one
+    // session generated and never got to keep.
+    std::vector<uint8_t> winner;
+    if (ReadWholeFile(sidecar, &winner) && !winner.empty()) {
+      std::string s = TrimTrailingWhitespace(std::string(
+          reinterpret_cast<const char*>(winner.data()), winner.size()));
+      if (!s.empty()) {
+        *key_b64 = std::move(s);
+        return true;
+      }
+    }
+  }
+  // Couldn't persist for any other reason (read-only location, etc.) --
+  // still usable for this one session with the freshly generated key.
+  return true;
+}
+
+// Depth-first scan of `root`. In each branch, stops at the first
+// manifest.json found (does not look for others further down that branch,
+// and two manifest.json files can't coexist in one folder on any real
+// filesystem). Anything beyond that -- a manifest.json nested deeper in an
+// already-matched branch, multiple candidates in one folder -- is simply
+// never visited, by construction, rather than detected and special-cased.
+static void ScanDir(const std::wstring& dir, int depth) {
+  if (depth > kMaxScanDepth) return;
+  const std::wstring manifest_path = dir + L"\\" + kManifestName;
+  const DWORD attrs = ::GetFileAttributesW(manifest_path.c_str());
+  if (attrs != INVALID_FILE_ATTRIBUTES &&
+      !(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+    std::vector<uint8_t> manifest_bytes;
+    if (ReadWholeFile(manifest_path, &manifest_bytes)) {
+      g_load_dirs.push_back(dir);  // load it regardless of key presence
+      if (!ManifestHasKey(manifest_bytes)) {
+        std::string key_b64;
+        if (LoadOrCreateKey(dir, &key_b64)) {
+          ManagedExtension e;
+          e.dir = dir + L"\\";
+          e.dir_lc = ToLowerCopy(e.dir);
+          e.key_b64 = std::move(key_b64);
+          g_managed.push_back(std::move(e));
+        }
+      }
+    }
+    return;  // stop here whether or not it was manageable -- don't descend
+  }
+  WIN32_FIND_DATAW fd{};
+  const std::wstring pattern = dir + L"\\*";
+  HANDLE h = ::FindFirstFileW(pattern.c_str(), &fd);
+  if (h == INVALID_HANDLE_VALUE) return;
+  do {
+    if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+    const std::wstring name = fd.cFileName;
+    if (name == L"." || name == L"..") continue;
+    ScanDir(dir + L"\\" + name, depth + 1);
+  } while (::FindNextFileW(h, &fd));
+  ::FindClose(h);
+}
+
+static void InitializeManagedExtensions(const std::optional<std::wstring>& extensions_dir) {
+  if (!extensions_dir || extensions_dir->empty()) return;
+  DWORD attrs = ::GetFileAttributesW(extensions_dir->c_str());
+  if (attrs == INVALID_FILE_ATTRIBUTES) {
+    // First run (or "extensions_dir" points somewhere not created yet):
+    // create it so the folder is there for the user to drop extensions
+    // into, without having to make it by hand first. Only creates this one
+    // folder -- its parent (the portable root) must already exist, which it
+    // does whenever the browser itself is running from inside it.
+    ::CreateDirectoryW(extensions_dir->c_str(), nullptr);
+    attrs = ::GetFileAttributesW(extensions_dir->c_str());
+  }
+  if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY))
+    return;  // couldn't create it (e.g. read-only location) or it's a file
+  ScanDir(*extensions_dir, 0);
+}
+
+// Finds the managed extension (if any) whose directory is an exact,
+// case-insensitive parent of `manifest_path`. Linear scan: the number of
+// portable extensions is expected to be small (a handful), so this is not
+// worth a map.
+static const ManagedExtension* FindManagedFor(const std::wstring& path_lc) {
+  for (const auto& e : g_managed) {
+    if (path_lc.size() > e.dir_lc.size() &&
+        path_lc.compare(0, e.dir_lc.size(), e.dir_lc) == 0 &&
+        path_lc.compare(e.dir_lc.size(), std::wstring::npos,
+                         ToLowerCopy(kManifestName)) == 0) {
+      return &e;
+    }
+  }
+  return nullptr;
+}
+
+// Per-handle state for a manifest.json whose content is being faked. The
+// real handle stays open (CloseHandle still needs to work on it) but
+// CreateFileW/GetFileSizeEx/ReadFile for it are answered from `content`
+// instead of touching the file again.
+struct FakedRead {
+  std::vector<uint8_t> content;
+  size_t position = 0;
+};
+
+static std::mutex g_faked_mutex;
+static std::unordered_map<HANDLE, FakedRead> g_faked;
+
+// Builds the injected manifest content: the original bytes with
+// `"key":"<base64>",` spliced in right after the first `{`. Not a full JSON
+// rewrite -- relies on manifest.json starting with `{` the way every valid
+// one does.
+static std::vector<uint8_t> BuildInjected(const std::vector<uint8_t>& original,
+                                           const std::string& key_b64) {
+  std::vector<uint8_t> out;
+  auto brace = std::find(original.begin(), original.end(),
+                          static_cast<uint8_t>('{'));
+  const size_t insert_at = (brace == original.end())
+                                ? 0
+                                : static_cast<size_t>(brace - original.begin()) + 1;
+  out.reserve(original.size() + key_b64.size() + 16);
+  out.insert(out.end(), original.begin(), original.begin() + insert_at);
+  const std::string field = "\"key\":\"" + key_b64 + "\",";
+  out.insert(out.end(), field.begin(), field.end());
+  out.insert(out.end(), original.begin() + insert_at, original.end());
+  return out;
+}
+
+}  // namespace ext_portable
+
+static auto RawCreateFileW_Ext = CreateFileW;
+static auto RawGetFileSizeEx_Ext = GetFileSizeEx;
+static auto RawReadFile_Ext = ReadFile;
+static auto RawCloseHandle_Ext = CloseHandle;
+
+static HANDLE WINAPI MyCreateFileW_Ext(
+    LPCWSTR lpFileName, DWORD dwDesiredAccess, DWORD dwShareMode,
+    LPSECURITY_ATTRIBUTES lpSecurityAttributes, DWORD dwCreationDisposition,
+    DWORD dwFlagsAndAttributes, HANDLE hTemplateFile) {
+  HANDLE h = RawCreateFileW_Ext(lpFileName, dwDesiredAccess, dwShareMode,
+                                lpSecurityAttributes, dwCreationDisposition,
+                                dwFlagsAndAttributes, hTemplateFile);
+  if (h == INVALID_HANDLE_VALUE || !lpFileName || ext_portable::g_managed.empty())
+    return h;
+  std::wstring path_lc(lpFileName);
+  for (wchar_t& c : path_lc) c = static_cast<wchar_t>(::towlower(c));
+  const ext_portable::ManagedExtension* ext =
+      ext_portable::FindManagedFor(path_lc);
+  if (!ext) return h;
+  std::vector<uint8_t> original;
+  LARGE_INTEGER size{};
+  if (!::GetFileSizeEx(h, &size) || size.QuadPart < 0 ||
+      static_cast<ULONGLONG>(size.QuadPart) > ext_portable::kMaxManifestBytes) {
+    return h;
+  }
+  original.resize(static_cast<size_t>(size.QuadPart));
+  DWORD read = 0;
+  if (!original.empty() &&
+      (!::ReadFile(h, original.data(), static_cast<DWORD>(original.size()),
+                    &read, nullptr) ||
+       read != original.size())) {
+    return h;
+  }
+  ext_portable::FakedRead faked;
+  faked.content = ext_portable::BuildInjected(original, ext->key_b64);
+  std::lock_guard<std::mutex> lock(ext_portable::g_faked_mutex);
+  ext_portable::g_faked[h] = std::move(faked);
+  return h;
+}
+
+static BOOL WINAPI MyGetFileSizeEx_Ext(HANDLE hFile, PLARGE_INTEGER lpFileSize) {
+  {
+    std::lock_guard<std::mutex> lock(ext_portable::g_faked_mutex);
+    auto it = ext_portable::g_faked.find(hFile);
+    if (it != ext_portable::g_faked.end()) {
+      if (lpFileSize)
+        lpFileSize->QuadPart = static_cast<LONGLONG>(it->second.content.size());
+      return TRUE;
+    }
+  }
+  return RawGetFileSizeEx_Ext(hFile, lpFileSize);
+}
+
+static BOOL WINAPI MyReadFile_Ext(HANDLE hFile, LPVOID lpBuffer,
+                                   DWORD nNumberOfBytesToRead,
+                                   LPDWORD lpNumberOfBytesRead,
+                                   LPOVERLAPPED lpOverlapped) {
+  {
+    std::lock_guard<std::mutex> lock(ext_portable::g_faked_mutex);
+    auto it = ext_portable::g_faked.find(hFile);
+    if (it != ext_portable::g_faked.end()) {
+      auto& f = it->second;
+      const size_t remaining = f.content.size() - f.position;
+      const size_t to_copy = std::min<size_t>(remaining, nNumberOfBytesToRead);
+      if (to_copy && lpBuffer)
+        std::memcpy(lpBuffer, f.content.data() + f.position, to_copy);
+      f.position += to_copy;
+      if (lpNumberOfBytesRead) *lpNumberOfBytesRead = static_cast<DWORD>(to_copy);
+      return TRUE;
+    }
+  }
+  return RawReadFile_Ext(hFile, lpBuffer, nNumberOfBytesToRead,
+                          lpNumberOfBytesRead, lpOverlapped);
+}
+
+static BOOL WINAPI MyCloseHandle_Ext(HANDLE hObject) {
+  {
+    std::lock_guard<std::mutex> lock(ext_portable::g_faked_mutex);
+    ext_portable::g_faked.erase(hObject);
+  }
+  return RawCloseHandle_Ext(hObject);
+}
+
+// Scans `extensions_dir` (if configured) and attaches the manifest.json
+// read hooks. No-op, and attaches nothing, if no extensions were found --
+// so unpacked-extension handling costs nothing for anyone not using it.
+static void SetupPortableExtensions(const std::optional<std::wstring>& extensions_dir) {
+  ext_portable::InitializeManagedExtensions(extensions_dir);
+  if (ext_portable::g_managed.empty()) return;
+  DetourTransactionBegin();
+  DetourUpdateThread(GetCurrentThread());
+  DetourAttach(reinterpret_cast<LPVOID*>(&RawCreateFileW_Ext),
+               reinterpret_cast<void*>(MyCreateFileW_Ext));
+  DetourAttach(reinterpret_cast<LPVOID*>(&RawGetFileSizeEx_Ext),
+               reinterpret_cast<void*>(MyGetFileSizeEx_Ext));
+  DetourAttach(reinterpret_cast<LPVOID*>(&RawReadFile_Ext),
+               reinterpret_cast<void*>(MyReadFile_Ext));
+  DetourAttach(reinterpret_cast<LPVOID*>(&RawCloseHandle_Ext),
+               reinterpret_cast<void*>(MyCloseHandle_Ext));
+  DetourTransactionCommit();
+}
+
 // ============================================================
 static void MakeGreen() {
   DetourTransactionBegin();
@@ -1075,8 +1507,9 @@ static std::wstring GetCommand(LPWSTR param) {
   std::wstring combined_enable;
   std::vector<std::wstring> final_args;
   final_args.reserve(args.size() + trailing_args.size() + 4);
-  bool has_user_data  = false;
-  bool has_disk_cache = false;
+  bool has_user_data      = false;
+  bool has_disk_cache     = false;
+  bool has_load_extension = false;
 
   for (auto& arg : args) {
     if (arg.starts_with(L"--disable-features=")) {
@@ -1086,8 +1519,9 @@ static std::wstring GetCommand(LPWSTR param) {
       if (!combined_enable.empty()) combined_enable += L',';
       combined_enable += arg.substr(wcslen(L"--enable-features="));
     } else {
-      if (arg.starts_with(L"--user-data-dir="))  has_user_data  = true;
-      if (arg.starts_with(L"--disk-cache-dir=")) has_disk_cache = true;
+      if (arg.starts_with(L"--user-data-dir="))   has_user_data      = true;
+      if (arg.starts_with(L"--disk-cache-dir="))  has_disk_cache     = true;
+      if (arg.starts_with(L"--load-extension="))  has_load_extension = true;
       final_args.push_back(arg);
     }
   }
@@ -1109,6 +1543,30 @@ static std::wstring GetCommand(LPWSTR param) {
     final_args.emplace_back(L"--user-data-dir=" + *config.user_data_dir);
   if (!has_disk_cache && config.disk_cache_dir)
     final_args.emplace_back(L"--disk-cache-dir=" + *config.disk_cache_dir);
+
+  // Auto-load unpacked extensions from `extensions_dir` -- ABSOLUTE paths,
+  // deliberately, not relative ones: this runs once, here, in the
+  // relaunching (pre-"--portable") process, so there is exactly one place
+  // that resolves `extensions_dir` and no ambiguity for Chromium to
+  // resolve a relative --load-extension path against (observed in testing
+  // to need a different number of "..\" depending on where msedge.exe
+  // sits -- not explained, and absolute paths sidestep the question
+  // entirely). Scanning here also means a key is generated/loaded before
+  // the switch is built, so the path list is already final.
+  if (!has_load_extension) {
+    ext_portable::InitializeManagedExtensions(config.extensions_dir);
+    // Every extension found gets loaded, regardless of whether it needed a
+    // generated key (g_managed is only the subset needing manifest.json
+    // read faking -- a narrower list, wrong source for this).
+    if (!ext_portable::g_load_dirs.empty()) {
+      std::wstring paths;
+      for (const auto& dir : ext_portable::g_load_dirs) {
+        if (!paths.empty()) paths += L',';
+        paths += dir;
+      }
+      final_args.emplace_back(L"--load-extension=" + paths);
+    }
+  }
 
   // Re-attach the "--" sentinel and anything positional after it, verbatim.
   for (auto& t : trailing_args) final_args.push_back(std::move(t));
@@ -1186,6 +1644,7 @@ static int Loader() {
       MakeGreen();
       IgnorePolicies();
       SuppressFalseUpgradeNotification();
+      SetupPortableExtensions(GetConfig().extensions_dir);
     }
   }
   return ExeMain();
