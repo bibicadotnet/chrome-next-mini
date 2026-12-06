@@ -17,6 +17,7 @@
 #include <new>
 #include <optional>
 #include <ranges>
+#include <sstream>
 #include <span>
 #include <string>
 #include <string_view>
@@ -121,6 +122,120 @@ static const std::wstring& GetAppDir() {
 static const std::wstring& GetIniPath() {
   static const std::wstring ini_path = GetAppDir() + L"\\chrome++.ini";
   return ini_path;
+}
+
+// ============================================================
+// chrome++.ini sync: creates the file if missing, adds any key this build
+// recognizes that the file doesn't have yet (with its default value), and
+// removes any key under [general] that isn't recognized anymore (e.g.
+// `win32k`, dropped once the sandbox mitigation it controlled became
+// unconditional). An existing recognized key is never touched -- only its
+// presence is checked, never its value.
+//
+// The template below is the single source of truth for which keys are
+// valid and what their defaults are; it's the same content shipped as
+// chrome++.ini, kept in sync with it by hand, not generated from it.
+// Default values are written exactly as given here (e.g. the unexpanded
+// `%app%\..\Data`) -- never a resolved absolute path, which would freeze
+// the file to one machine/location and defeat the point of defaulting.
+//
+// Best-effort throughout: if the file is open elsewhere and a write fails,
+// that key is simply left as it was; GetIniInt/GetIniString already fall
+// back to the same in-code default for a key missing from the file, so
+// this session's actual behavior is unaffected either way. Runs once, in
+// the first-launch (pre-"--portable") process only.
+static std::wstring ToLowerCopy(const std::wstring& s) {
+  std::wstring out = s;
+  for (wchar_t& c : out) c = static_cast<wchar_t>(::towlower(c));
+  return out;
+}
+
+static const wchar_t* const kIniTemplate =
+    L"data_dir=%app%\\..\\Data\r\n"
+    L"cache_dir=%app%\\..\\Cache\r\n"
+    L"extensions_dir=%app%\\..\\Extensions\r\n"
+    L"command_line=\r\n"
+    L"ignore_policies=0\r\n"
+    L"policy_key=Portable\r\n";
+
+static std::vector<std::pair<std::wstring, std::wstring>> ParseIniTemplate() {
+  std::vector<std::pair<std::wstring, std::wstring>> out;
+  std::wstringstream stream{std::wstring(kIniTemplate)};
+  std::wstring line;
+  while (std::getline(stream, line)) {
+    while (!line.empty() && (line.back() == L'\r' || line.back() == L'\n'))
+      line.pop_back();
+    const size_t eq = line.find(L'=');
+    if (eq == std::wstring::npos) continue;
+    out.emplace_back(line.substr(0, eq), line.substr(eq + 1));
+  }
+  return out;
+}
+
+// Returns every key currently under [general], lowercased, for presence
+// checks. Works whether the file exists or not (an empty/missing file just
+// yields an empty list).
+static std::vector<std::wstring> GetExistingIniKeys() {
+  std::vector<std::wstring> keys;
+  std::vector<wchar_t> buffer(512);
+  while (true) {
+    const DWORD read = GetPrivateProfileSectionW(
+        L"general", buffer.data(), static_cast<DWORD>(buffer.size()),
+        GetIniPath().c_str());
+    if (read < buffer.size() - 2) break;
+    buffer.resize(buffer.size() * 2);
+  }
+  for (const wchar_t* p = buffer.data(); *p; p += wcslen(p) + 1) {
+    const std::wstring entry(p);
+    const size_t eq = entry.find(L'=');
+    keys.push_back(
+        ToLowerCopy(eq == std::wstring::npos ? entry
+                                                             : entry.substr(0, eq)));
+  }
+  return keys;
+}
+
+static void SyncIniWithTemplate() {
+  const auto template_kv = ParseIniTemplate();
+  const auto existing_lc = GetExistingIniKeys();
+  const auto has_existing = [&](const std::wstring& key_lc) {
+    return std::find(existing_lc.begin(), existing_lc.end(), key_lc) !=
+           existing_lc.end();
+  };
+
+  // Add whatever this build recognizes but the file doesn't have yet.
+  for (const auto& [key, default_value] : template_kv) {
+    if (!has_existing(ToLowerCopy(key))) {
+      WritePrivateProfileStringW(L"general", key.c_str(), default_value.c_str(),
+                                  GetIniPath().c_str());
+    }
+  }
+
+  // Remove whatever the file has that this build no longer recognizes.
+  std::vector<std::wstring> valid_lc;
+  for (const auto& [key, _] : template_kv)
+    valid_lc.push_back(ToLowerCopy(key));
+  // Re-read key names in their ORIGINAL case for the delete call --
+  // WritePrivateProfileStringW needs the actual key name as it appears in
+  // the file to remove the right line.
+  std::vector<wchar_t> buffer(512);
+  while (true) {
+    const DWORD read = GetPrivateProfileSectionW(
+        L"general", buffer.data(), static_cast<DWORD>(buffer.size()),
+        GetIniPath().c_str());
+    if (read < buffer.size() - 2) break;
+    buffer.resize(buffer.size() * 2);
+  }
+  for (const wchar_t* p = buffer.data(); *p; p += wcslen(p) + 1) {
+    const std::wstring entry(p);
+    const size_t eq = entry.find(L'=');
+    const std::wstring key = eq == std::wstring::npos ? entry : entry.substr(0, eq);
+    if (std::find(valid_lc.begin(), valid_lc.end(),
+                   ToLowerCopy(key)) == valid_lc.end()) {
+      WritePrivateProfileStringW(L"general", key.c_str(), nullptr,
+                                  GetIniPath().c_str());
+    }
+  }
 }
 
 static std::wstring GetIniString(const wchar_t* section, const wchar_t* key,
@@ -1633,6 +1748,12 @@ static int Loader() {
     // Read chrome++.ini once, before any hook is attached.
     GetConfig();
     if (!GetSwitchValue(param, L"--portable").has_value()) {
+      // Keep chrome++.ini in sync with this build before anything reads
+      // it: add keys this build recognizes but the file doesn't have yet,
+      // drop keys it no longer recognizes. Best-effort and side-effect
+      // only -- GetConfig() above already fell back to the same in-code
+      // defaults for this session regardless of whether this succeeds.
+      SyncIniWithTemplate();
       // First launch: relaunch with portable args. Returns only on failure,
       // in which case the stock browser runs with no hooks at all.
       Portable(param);
