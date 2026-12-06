@@ -21,12 +21,12 @@ Tải `edge_portable-*.zip` ở trang [Releases](https://github.com/bibicadotnet
 ## Cấu hình (`chrome++.ini`)
 
 Mặc định:
-```ini
+```
 [general]
 data_dir=%app%\..\Data
 cache_dir=%app%\..\Cache
 extensions_dir=%app%\..\Extensions
-command_line=--no-first-run --no-default-browser-check
+command_line=
 ignore_policies=0
 policy_key=Portable
 ```
