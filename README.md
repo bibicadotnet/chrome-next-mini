@@ -4,14 +4,17 @@ Bản portable tối giản, dựa trên logic có sẵn từ [Chrome++ Next](ht
 
 ## Cài đặt
 
-Tải `edge_portable-*.zip` ở trang [Releases](https://github.com/bibicadotnet/chrome-next-mini/releases/latest), giải nén.
+Tải gói `edge_portable-*.zip` tại trang [Releases](https://github.com/bibicadotnet/chrome-next-mini/releases/latest) và giải nén, sau đó làm theo hướng dẫn tương ứng với trình duyệt của bạn:
 
-- Chrome / Chromium / Brave / Helium / Vivaldi / Cốc Cốc / Catsxp / Yandex: chép `chrome++.ini` và `version.dll` vào cùng thư mục chứa file `.exe` của trình duyệt đó (`chrome.exe`, `brave.exe`, `browser.exe`... tuỳ trình duyệt).
+* **Với Chrome / Chromium / Brave / Helium / Vivaldi / Cốc Cốc / Catsxp / Yandex:**
+  - Chép `chrome++.ini` và `version.dll` vào cùng thư mục chứa file chạy chính (`.exe`) của trình duyệt đó (`chrome.exe`, `brave.exe`, `browser.exe`... tùy trình duyệt).
 
-- Edge: chép `chrome++.ini`, `setdll-x64.exe`, `version.dll` vào cùng thư mục với `msedge.exe`, mở PowerShell tại đó, chạy:
-```
-./setdll-x64.exe /d:version.dll msedge.exe
-```
+* **Với Edge:**
+  - Chép `chrome++.ini`, `setdll-x64.exe` và `version.dll` vào cùng thư mục với `msedge.exe`.
+  - Mở PowerShell tại thư mục này và chạy lệnh:
+     ```powershell
+     .\setdll-x64.exe /d:version.dll msedge.exe
+     ```
 
 ## Cảnh báo
 
@@ -74,7 +77,7 @@ Windows Registry Editor Version 5.00
 "HelpMeWriteSettings"=dword:00000002
 "AIModeSettings"=dword:00000001
 ```
-> **Đường dẫn nhánh Registry cho từng trình duyệt (với `policy_key=Portable`):**
+> **Lưu ý:** Tính năng `policy_key` chỉ hỗ trợ các trình duyệt trong danh sách dưới đây:
 > * **Microsoft Edge:** `[HKEY_CURRENT_USER\SOFTWARE\Policies\Microsoft\Edge_Portable]`
 > * **Google Chrome:** `[HKEY_CURRENT_USER\SOFTWARE\Policies\Google\Chrome_Portable]`
 > * **Chromium:** `[HKEY_CURRENT_USER\SOFTWARE\Policies\Chromium_Portable]`
@@ -85,6 +88,6 @@ Windows Registry Editor Version 5.00
 > * **Vivaldi:** `[HKEY_CURRENT_USER\SOFTWARE\Policies\Vivaldi_Portable]`
 > * **Yandex Browser:** `[HKEY_CURRENT_USER\SOFTWARE\Policies\YandexBrowser_Portable]`
 >
-> *(Nếu đổi `policy_key` sang tên khác, chỉ cần thay hậu tố `_Portable` bằng `_<tên_mới>` tương ứng).*
+> *(Nếu đổi `policy_key` sang tên khác, thay hậu tố `_Portable` bằng `_<tên_mới>` tương ứng).*
 
 3. Nhấp đúp vào file `.reg` vừa tạo để nạp vào Registry, sau đó khởi động lại trình duyệt (kiểm tra tại `edge://policy` hoặc `chrome://policy`). Nếu muốn dùng chung Policy mặc định của hệ thống, chỉ cần để trống `policy_key=`.
