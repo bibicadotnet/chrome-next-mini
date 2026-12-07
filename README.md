@@ -18,31 +18,73 @@ Tải `edge_portable-*.zip` ở trang [Releases](https://github.com/bibicadotnet
 - Phương pháp patch để chạy ở chế độ di động, Microsoft Defender Antivirus đôi khi có thể nhận diện nhầm nó là một phần mềm độc hại (thường sau 3-7 ngày, khi Microsoft cập nhập dữ liệu, sẽ hết cảnh báo)
 - Các nội dung video, âm thanh có áp dụng kiểm tra bản quyền DRM như Netfix, Spotify sẽ không chạy được.
 
-## Cấu hình (`chrome++.ini`)
+## Cấu hình chrome++.ini mặc định
 
-Mặc định:
-```
+Các tuỳ chọn đơn giản nhất có thể
+
+```ini
 [general]
 data_dir=%app%\..\Data
 cache_dir=%app%\..\Cache
 extensions_dir=%app%\..\Extensions
 command_line=
-ignore_policies=0
 policy_key=Portable
 ```
 
-Cách cấu hình
+## Cách cấu hình
 
-| Dòng | Dùng để làm gì |
-|---|---|
-| `data_dir`, `cache_dir` | Thư mục lưu dữ liệu và cache (nên để mặc định).|
-| `extensions_dir` | Thư mục chứa các extension cài ngoài (tải thủ công, không qua Store) muốn mang theo khi đổi máy (nên để mặc định). Hướng dẫn chi tiết bên dưới. |
-| `command_line` | Thêm tham số khởi chạy cho trình duyệt, cách nhau bằng dấu cách, ví dụ `--lang=vi --no-first-run`. Không cần đặt trong ngoặc kép dù giá trị có khoảng trắng. |
-| `ignore_policies` | Đặt `1` nếu muốn bản portable này hoàn toàn không bị ảnh hưởng bởi các cấu hình regedit (policy) có sẵn trên máy. |
-| `policy_key` | Đặt tên riêng (ví dụ `Portable`, `v138`) để bản này đọc cấu hình policy ở một nhánh registry riêng, không dùng chung với bản cài đặt gốc hay các bản portable khác. Để trống thì dùng chung nhánh mặc định. |
+| Tùy chọn | Chức năng |
+| --- | --- |
+| `data_dir`, `cache_dir` | Thư mục lưu dữ liệu và cache |
+| `extensions_dir` | Thư mục chứa các extension cài ngoài (tải thủ công, không qua Store) muốn mang theo khi đổi máy. [Hướng dẫn chi tiết bên dưới](#dùng-extension-cài-ngoài-extensions_dir). |
+| `command_line` | Thêm tham số khởi chạy cho trình duyệt, cách nhau bằng dấu cách, ví dụ `--lang=vi --no-first-run`. |
+| `policy_key` | Đặt tên riêng (ví dụ `Portable`, `v138`) để bản này đọc cấu hình policy ở một nhánh registry riêng, không dùng chung với bản cài đặt gốc hay các bản portable khác. Để trống thì dùng chung nhánh mặc định. [Hướng dẫn chi tiết bên dưới](#cấu-hình-policy-riêng-policy_key). |
 
-Dùng extension cài ngoài (`extensions_dir`)
+---
+
+### Dùng extension cài ngoài (`extensions_dir`)
 
 1. Tắt trình duyệt (nếu đang mở).
 2. Chép nguyên thư mục giải nén của extension vào thư mục `Extensions` (đã có sẵn từ lần chạy đầu, cạnh `Data`/`Cache`).
 3. Mở lại trình duyệt, extension tự được tải, không cần làm gì thêm.
+
+---
+
+### Cấu hình Policy riêng (`policy_key`)
+
+Mặc định `policy_key=Portable` được bật sẵn để bản portable đọc cấu hình từ một nhánh registry tách biệt, tránh xung đột với bản cài đặt gốc trên máy.
+
+1. Đặt tên định danh trong `chrome++.ini` (mặc định là `policy_key=Portable`).
+
+2. Tạo một file văn bản đuôi `.reg` (ví dụ `policy.reg`) với nội dung mẫu bên dưới (đổi `Microsoft\Edge_Portable` thành trình duyệt bạn dùng: `Google\Chrome_Portable`, `Chromium_Portable`, `BraveSoftware\Brave_Portable`, `CocCoc_Portable`...):
+
+```reg
+Windows Registry Editor Version 5.00
+
+; Phục hồi về mặc định
+[-HKEY_CURRENT_USER\SOFTWARE\Policies\Microsoft\Edge_Portable]
+
+; Cấu hình cài đặt
+[HKEY_CURRENT_USER\SOFTWARE\Policies\Microsoft\Edge_Portable]
+
+; Không dùng AI
+"GeminiSettings"=dword:00000001
+"GenAILocalFoundationalModelSettings"=dword:00000001
+"AutofillPredictionSettings"=dword:00000002
+"HelpMeWriteSettings"=dword:00000002
+"AIModeSettings"=dword:00000001
+```
+> **Đường dẫn nhánh Registry cho từng trình duyệt (với `policy_key=Portable`):**
+> * **Microsoft Edge:** `[HKEY_CURRENT_USER\SOFTWARE\Policies\Microsoft\Edge_Portable]`
+> * **Google Chrome:** `[HKEY_CURRENT_USER\SOFTWARE\Policies\Google\Chrome_Portable]`
+> * **Chromium:** `[HKEY_CURRENT_USER\SOFTWARE\Policies\Chromium_Portable]`
+> * **Brave:** `[HKEY_CURRENT_USER\SOFTWARE\Policies\BraveSoftware\Brave_Portable]`
+> * **Cốc Cốc:** `[HKEY_CURRENT_USER\SOFTWARE\Policies\CocCoc_Portable]`
+> * **Catsxp:** `[HKEY_CURRENT_USER\SOFTWARE\Policies\CatsxpSoftware\Catsxp_Portable]`
+> * **Helium:** `[HKEY_CURRENT_USER\SOFTWARE\Policies\Helium_Portable]`
+> * **Vivaldi:** `[HKEY_CURRENT_USER\SOFTWARE\Policies\Vivaldi_Portable]`
+> * **Yandex Browser:** `[HKEY_CURRENT_USER\SOFTWARE\Policies\YandexBrowser_Portable]`
+>
+> *(Nếu đổi `policy_key` sang tên khác, chỉ cần thay hậu tố `_Portable` bằng `_<tên_mới>` tương ứng).*
+
+3. Nhấp đúp vào file `.reg` vừa tạo để nạp vào Registry, sau đó khởi động lại trình duyệt (kiểm tra tại `edge://policy` hoặc `chrome://policy`). Nếu muốn dùng chung Policy mặc định của hệ thống, chỉ cần để trống `policy_key=`.
