@@ -1598,9 +1598,20 @@ static std::wstring GetCommand(LPWSTR param) {
   auto [args, trailing_args] =
       SeparateSentinelArgs(ParseCommandLineArgs(command_line));
 
-  // Append args from ini command_line=
-  for (auto& extra : ParseConfiguredArgs(config.command_line))
+  // Append args from ini command_line=. Unlike a normal Windows command
+  // line, `"` here is never a grouping delimiter to strip during parsing
+  // (ParseConfiguredArgs splits purely on " --", matching upstream) -- so a
+  // quote typed or pasted out of habit (e.g. copied from another portable
+  // browser's config, which may expect OS-standard quoting) would
+  // otherwise survive as a literal character and can break a path-like
+  // switch value (seen with `--load-extension="..."` once the value also
+  // contains a space, see README). Stripped per already-split argument,
+  // not from the raw ini string before splitting, so this can't shift
+  // where ParseConfiguredArgs finds its " --" boundaries.
+  for (auto& extra : ParseConfiguredArgs(config.command_line)) {
+    std::erase(extra, L'"');
     args.push_back(std::move(extra));
+  }
 
   args.emplace_back(L"--portable");
 
