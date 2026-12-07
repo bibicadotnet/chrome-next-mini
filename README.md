@@ -65,18 +65,12 @@ Mặc định `policy_key=Portable` được bật sẵn để bản portable đ
 Windows Registry Editor Version 5.00
 
 ; Phục hồi về mặc định
-[-HKEY_CURRENT_USER\SOFTWARE\Policies\Microsoft\Edge_Portable]
-
+[-HKEY_LOCAL_MACHINE\Software\Policies\Microsoft\Edge_Portable]
 ; Cấu hình cài đặt
 [HKEY_CURRENT_USER\SOFTWARE\Policies\Microsoft\Edge_Portable]
-
-; Không dùng AI
-"GeminiSettings"=dword:00000001
-"GenAILocalFoundationalModelSettings"=dword:00000001
-"AutofillPredictionSettings"=dword:00000002
-"HelpMeWriteSettings"=dword:00000002
-"AIModeSettings"=dword:00000001
+"ApplicationBoundEncryptionEnabled"=dword:00000000
 ```
+
 > **Lưu ý:** Tính năng `policy_key` chỉ hỗ trợ các trình duyệt trong danh sách dưới đây:
 > * **Microsoft Edge:** `[HKEY_CURRENT_USER\SOFTWARE\Policies\Microsoft\Edge_Portable]`
 > * **Google Chrome:** `[HKEY_CURRENT_USER\SOFTWARE\Policies\Google\Chrome_Portable]`
