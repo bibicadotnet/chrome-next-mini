@@ -155,7 +155,6 @@ static const wchar_t* const kIniTemplate =
     L"cache_dir=%app%\\..\\Cache\r\n"
     L"extensions_dir=%app%\\..\\Extensions\r\n"
     L"command_line=\r\n"
-    L"ignore_policies=0\r\n"
     L"policy_key=Portable\r\n";
 
 static std::vector<std::pair<std::wstring, std::wstring>> ParseIniTemplate() {
@@ -165,6 +164,8 @@ static std::vector<std::pair<std::wstring, std::wstring>> ParseIniTemplate() {
   while (std::getline(stream, line)) {
     while (!line.empty() && (line.back() == L'\r' || line.back() == L'\n'))
       line.pop_back();
+    const size_t first = line.find_first_not_of(L" \t");
+    if (first == std::wstring::npos || line[first] == L';') continue;  // blank or comment
     const size_t eq = line.find(L'=');
     if (eq == std::wstring::npos) continue;
     out.emplace_back(line.substr(0, eq), line.substr(eq + 1));
@@ -172,70 +173,62 @@ static std::vector<std::pair<std::wstring, std::wstring>> ParseIniTemplate() {
   return out;
 }
 
-// Returns every key currently under [general], lowercased, for presence
-// checks. Works whether the file exists or not (an empty/missing file just
-// yields an empty list).
-static std::vector<std::wstring> GetExistingIniKeys() {
-  std::vector<std::wstring> keys;
-  std::vector<wchar_t> buffer(512);
-  while (true) {
-    const DWORD read = GetPrivateProfileSectionW(
-        L"general", buffer.data(), static_cast<DWORD>(buffer.size()),
-        GetIniPath().c_str());
-    if (read < buffer.size() - 2) break;
-    buffer.resize(buffer.size() * 2);
-  }
-  for (const wchar_t* p = buffer.data(); *p; p += wcslen(p) + 1) {
-    const std::wstring entry(p);
-    const size_t eq = entry.find(L'=');
-    keys.push_back(
-        ToLowerCopy(eq == std::wstring::npos ? entry
-                                                             : entry.substr(0, eq)));
-  }
-  return keys;
+// Single source of truth for every ini default: reads it straight out of
+// kIniTemplate instead of a second, independently-maintained hardcoded
+// value (which drifted once already -- LoadConfig's old default for
+// `policy_key` was "", not kIniTemplate's "Portable", so the very first
+// launch on a machine with no chrome++.ini yet used a different policy_key
+// than what SyncIniWithTemplate wrote to disk moments later).
+static std::wstring TemplateDefault(const wchar_t* key) {
+  for (const auto& [k, v] : ParseIniTemplate())
+    if (lstrcmpiW(k.c_str(), key) == 0) return v;
+  return L"";  // not reached for any of the keys actually queried below
 }
 
 static void SyncIniWithTemplate() {
-  const auto template_kv = ParseIniTemplate();
-  const auto existing_lc = GetExistingIniKeys();
-  const auto has_existing = [&](const std::wstring& key_lc) {
-    return std::find(existing_lc.begin(), existing_lc.end(), key_lc) !=
-           existing_lc.end();
-  };
-
-  // Add whatever this build recognizes but the file doesn't have yet.
-  for (const auto& [key, default_value] : template_kv) {
-    if (!has_existing(ToLowerCopy(key))) {
-      WritePrivateProfileStringW(L"general", key.c_str(), default_value.c_str(),
-                                  GetIniPath().c_str());
+  // Read whatever [general] currently has (empty/absent if the file
+  // doesn't exist yet -- WritePrivateProfileSectionW below creates it), as key (lowercased) -> value,
+  // so an existing value is carried over as-is rather than reset to the
+  // template's default.
+  std::unordered_map<std::wstring, std::wstring> existing;
+  {
+    std::vector<wchar_t> buffer(512);
+    while (true) {
+      const DWORD read = GetPrivateProfileSectionW(
+          L"general", buffer.data(), static_cast<DWORD>(buffer.size()),
+          GetIniPath().c_str());
+      if (read < buffer.size() - 2) break;
+      buffer.resize(buffer.size() * 2);
+    }
+    for (const wchar_t* p = buffer.data(); *p; p += wcslen(p) + 1) {
+      const std::wstring entry(p);
+      const size_t eq = entry.find(L'=');
+      if (eq == std::wstring::npos) continue;
+      existing[ToLowerCopy(entry.substr(0, eq))] = entry.substr(eq + 1);
     }
   }
 
-  // Remove whatever the file has that this build no longer recognizes.
-  std::vector<std::wstring> valid_lc;
-  for (const auto& [key, _] : template_kv)
-    valid_lc.push_back(ToLowerCopy(key));
-  // Re-read key names in their ORIGINAL case for the delete call --
-  // WritePrivateProfileStringW needs the actual key name as it appears in
-  // the file to remove the right line.
-  std::vector<wchar_t> buffer(512);
-  while (true) {
-    const DWORD read = GetPrivateProfileSectionW(
-        L"general", buffer.data(), static_cast<DWORD>(buffer.size()),
-        GetIniPath().c_str());
-    if (read < buffer.size() - 2) break;
-    buffer.resize(buffer.size() * 2);
+  // Rebuild [general] from scratch, in template order: each recognized
+  // key keeps its existing value if the file had one, otherwise gets the
+  // template's default. Anything not in the template (an obsolete key
+  // like the old `win32k`, a typo, a key from some other tool) is simply
+  // left out -- WritePrivateProfileSectionW replaces the WHOLE section
+  // with exactly what's passed here, nothing carries over implicitly.
+  // This also fixes key ORDER to always match the template, which
+  // appending/removing key by key (the previous approach here) could not
+  // do: an upgraded file would get new keys tacked onto the end instead
+  // of sitting in their template position. The trade-off is that a
+  // comment a user hand-added to the file won't survive this rewrite.
+  std::wstring section;
+  for (const auto& [key, default_value] : ParseIniTemplate()) {
+    const auto it = existing.find(ToLowerCopy(key));
+    section += key;
+    section += L'=';
+    section += (it != existing.end()) ? it->second : default_value;
+    section += L'\0';
   }
-  for (const wchar_t* p = buffer.data(); *p; p += wcslen(p) + 1) {
-    const std::wstring entry(p);
-    const size_t eq = entry.find(L'=');
-    const std::wstring key = eq == std::wstring::npos ? entry : entry.substr(0, eq);
-    if (std::find(valid_lc.begin(), valid_lc.end(),
-                   ToLowerCopy(key)) == valid_lc.end()) {
-      WritePrivateProfileStringW(L"general", key.c_str(), nullptr,
-                                  GetIniPath().c_str());
-    }
-  }
+  section += L'\0';
+  WritePrivateProfileSectionW(L"general", section.c_str(), GetIniPath().c_str());
 }
 
 static std::wstring GetIniString(const wchar_t* section, const wchar_t* key,
@@ -329,18 +322,16 @@ struct Config {
   std::optional<std::wstring> user_data_dir;
   std::optional<std::wstring> disk_cache_dir;
   std::optional<std::wstring> extensions_dir;
-  bool ignore_policies = false;
 };
 
 // "none" -> no switch is passed (browser default); blank or missing ->
-// `..\<dir_type>` next to the app dir; otherwise env vars and %app% expand.
-static std::optional<std::wstring> LoadDirPath(const wchar_t* dir_type,
-                                               const wchar_t* key) {
-  const std::wstring default_path =
-      GetAbsolutePath(GetAppDir() + L"\\..\\" + dir_type);
-  std::wstring value = GetIniString(L"general", key, default_path.c_str());
+// kIniTemplate's default for this key (e.g. `%app%\..\Data`); otherwise
+// env vars and %app% expand.
+static std::optional<std::wstring> LoadDirPath(const wchar_t* key) {
+  const std::wstring template_default = TemplateDefault(key);
+  std::wstring value = GetIniString(L"general", key, template_default.c_str());
   if (lstrcmpiW(value.c_str(), L"none") == 0) return std::nullopt;
-  if (value.empty()) value = default_path;
+  if (value.empty()) value = template_default;
   std::wstring expanded = ExpandEnvironmentPath(value);
   ReplaceStringInPlace(expanded, L"%app%", GetAppDir());
   return GetAbsolutePath(expanded);
@@ -348,12 +339,13 @@ static std::optional<std::wstring> LoadDirPath(const wchar_t* dir_type,
 
 static Config LoadConfig() {
   Config c;
-  c.command_line = GetIniString(L"general", L"command_line");
-  c.policy_key = GetIniString(L"general", L"policy_key");
-  c.user_data_dir = LoadDirPath(L"Data", L"data_dir");
-  c.disk_cache_dir = LoadDirPath(L"Cache", L"cache_dir");
-  c.extensions_dir = LoadDirPath(L"Extensions", L"extensions_dir");
-  c.ignore_policies = GetIniInt(L"general", L"ignore_policies", 0) != 0;
+  c.command_line = GetIniString(L"general", L"command_line",
+                                 TemplateDefault(L"command_line").c_str());
+  c.policy_key = GetIniString(L"general", L"policy_key",
+                               TemplateDefault(L"policy_key").c_str());
+  c.user_data_dir = LoadDirPath(L"data_dir");
+  c.disk_cache_dir = LoadDirPath(L"cache_dir");
+  c.extensions_dir = LoadDirPath(L"extensions_dir");
   return c;
 }
 
@@ -1271,7 +1263,7 @@ static void SetAppId() {
 static auto RawRegOpenKeyExW = RegOpenKeyExW;
 
 // Vendor policy path prefixes we intercept. This is the ONE place to edit to
-// support another browser: both `ignore_policies` and `policy_key` use it.
+// support another browser: `policy_key` redirection uses it.
 // To find a browser's prefix, run Process Monitor (filter: Process Name is
 // <browser>.exe, Path contains \Policies\) and copy the path up to the
 // vendor/product name. Prefix matching, so `Policies\Chromium` also covers
@@ -1403,9 +1395,6 @@ static LSTATUS APIENTRY MyRegOpenKeyExW(HKEY hKey, LPCWSTR lpSubKey,
                                          PHKEY phkResult) {
   if ((hKey == HKEY_LOCAL_MACHINE || hKey == HKEY_CURRENT_USER) &&
       IsPolicyKey(lpSubKey)) {
-    if (GetConfig().ignore_policies)
-      return ERROR_FILE_NOT_FOUND;
-
     const std::wstring& suffix = GetPolicyKeySuffix();
     if (!suffix.empty()) {
       const std::wstring redirected = RedirectPolicySubKey(lpSubKey, suffix);
@@ -1432,7 +1421,7 @@ static LSTATUS APIENTRY MyRegQueryValueExW(HKEY hKey, LPCWSTR lpValueName,
                               lpcbData);
 }
 
-// Separate raw pointer so this hook is fully independent of IgnorePolicies.
+// Separate raw pointer so this hook is fully independent of RedirectPolicyBranch.
 static auto RawRegOpenKeyExW_Upgrade = RegOpenKeyExW;
 
 // The "installed version" probe opens a `Clients` key under the updater's
@@ -1464,15 +1453,13 @@ static LSTATUS APIENTRY MyRegOpenKeyExW_Upgrade(HKEY hKey, LPCWSTR lpSubKey,
   return result;
 }
 
-static void IgnorePolicies() {
-  const bool ignore = GetConfig().ignore_policies;
-  const bool redirect = !GetPolicyKeySuffix().empty();
-  if (!ignore && !redirect) return;
+static void RedirectPolicyBranch() {
+  if (GetPolicyKeySuffix().empty()) return;  // policy_key= (empty): no-op
   DetourTransactionBegin();
   DetourUpdateThread(GetCurrentThread());
   DetourAttach(reinterpret_cast<LPVOID*>(&RawRegOpenKeyExW),
                reinterpret_cast<void*>(MyRegOpenKeyExW));
-  LogDetourStatus(L"IgnorePolicies", DetourTransactionCommit());
+  LogDetourStatus(L"RedirectPolicyBranch", DetourTransactionCommit());
 }
 
 static void SuppressFalseUpgradeNotification() {
@@ -1763,7 +1750,7 @@ static int Loader() {
       // renderer/GPU/utility/crashpad-handler process.
       SetAppId();
       MakeGreen();
-      IgnorePolicies();
+      RedirectPolicyBranch();
       SuppressFalseUpgradeNotification();
       SetupPortableExtensions(GetConfig().extensions_dir);
     }
@@ -1836,7 +1823,7 @@ BOOL WINAPI DllMain(HINSTANCE hModule, DWORD dwReason, LPVOID) {
     LoadSysDll(hModule);
 
     // Detour the exe's entry point. The actual hook set (MakeGreen,
-    // SetAppId, IgnorePolicies, SuppressFalseUpgradeNotification) is
+    // SetAppId, RedirectPolicyBranch, SuppressFalseUpgradeNotification) is
     // decided later, inside Loader(), once the command line can be
     // inspected for "-type=" / "--portable" — exactly mirroring
     // chrome++.cc's InstallLoader()/Loader()/ChromePlusCommand() split.

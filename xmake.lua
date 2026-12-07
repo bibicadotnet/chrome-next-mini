@@ -1,5 +1,5 @@
-local APP_VERSION = "1.1.0"
-local ver = APP_VERSION:split("%.")  -- {"1", "0", "9"}
+local APP_VERSION = "1.1.1"
+local ver = APP_VERSION:split("%.")  -- {"1", "1", "0"}
 local VER_MAJOR = ver[1] or "1"
 local VER_MINOR = ver[2] or "0"
 local VER_PATCH = ver[3] or "0"
