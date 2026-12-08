@@ -1,7 +1,6 @@
 #include <windows.h>
 #include <wincrypt.h>
 #include <psapi.h>
-#include <tlhelp32.h>
 #include <shlwapi.h>
 #include <shellapi.h>
 #include <propkey.h>
@@ -11,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdint>
 #include <cstring>
 #include <cwctype>
 #include <memory>
@@ -435,91 +435,55 @@ static void LogDetourStatus(const wchar_t* what, LONG status) {
   OutputDebugStringW(text);
 }
 
-// ============================================================
-// Freeze the other threads while Detours patches a function
+// ------------------------------------------------------------
+// Import-thunk skipping.
 //
-// DetourUpdateThread() suspends a thread and, at commit, moves its
-// instruction pointer out of any prologue that is being overwritten.
-// Enrolling only the current thread (as before) leaves a race: another
-// thread that is executing the first bytes of a hooked function at that
-// instant runs half-written code. That matters most for the hot functions
-// hooked here (RegOpenKeyExW, RegQueryValueExW, CoCreateInstance, ...).
-//
-// Used ONLY by the hook installs that run from Loader() (exe entry point,
-// loader lock not held). Never from DllMain (InstallLoader / LoadSysDll):
-// suspending threads there can deadlock against the loader.
-//
-// Safety notes:
-//  - the thread list and every handle are collected BEFORE the first
-//    SuspendThread, so this code allocates nothing while a thread is frozen
-//    (Detours itself still makes a few small allocations);
-//  - if a thread can't be suspended the transaction is aborted and retried;
-//    after 3 failed attempts it falls back to the old behaviour (current
-//    thread only), so hooks are never lost because of this;
-//  - `[debug]` / `freeze_threads=0` in chrome++.ini turns it off.
-// ============================================================
-static std::vector<HANDLE> g_frozen_threads;
-
-static void ReleaseFrozenThreads() {
-  for (HANDLE h : g_frozen_threads) CloseHandle(h);
-  g_frozen_threads.clear();
+// Some Windows 10 exports start with an import thunk (`jmp [rip+disp32]`,
+// encoded FF 25 .. or 48 FF 25 ..). Detours skips the 6-byte FF 25 form on
+// its own but NOT the 7-byte REX.W form, so it would hook the thunk itself
+// and relocate that rip-relative `jmp` into the trampoline. The trampoline
+// is only guaranteed to sit within +-2GB of the *function*, not of the thunk's
+// IAT slot, so the relocated disp32 can overflow and the jump lands on the
+// wrong address (observed crash: AV at 0xFFFFFFFFFFFFFFFF inside the
+// trampoline of SetCurrentProcessExplicitAppUserModelID in shell32).
+// Following the thunk to the real function first avoids this: the real
+// function normally starts with an ordinary prologue.
+// ------------------------------------------------------------
+static HMODULE ModuleOf(const void* p) {
+  HMODULE m = nullptr;
+  GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                         GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                     reinterpret_cast<LPCWSTR>(p), &m);
+  return m;
 }
 
-// Enrolls every other thread of this process in the pending transaction.
-// Returns false if one of them could not be suspended.
-static bool EnrollOtherThreads() {
-  static const bool enabled = GetIniInt(L"debug", L"freeze_threads", 1) != 0;
-  if (!enabled) return true;
-
-  const DWORD pid = GetCurrentProcessId();
-  const DWORD self = GetCurrentThreadId();
-
-  std::vector<DWORD> ids;
-  ids.reserve(512);
-  HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-  if (snap == INVALID_HANDLE_VALUE) return true;  // unknown: behave as before
-  THREADENTRY32 te{ .dwSize = sizeof(te) };
-  for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te)) {
-    if (te.th32OwnerProcessID == pid && te.th32ThreadID != self)
-      ids.push_back(te.th32ThreadID);
-    te.dwSize = sizeof(te);
+static void* SkipImportThunk(void* fn) {
+  for (int i = 0; i < 4; ++i) {
+    const BYTE* p = static_cast<const BYTE*>(fn);
+    size_t len = 0;
+    if (p[0] == 0xFF && p[1] == 0x25) len = 6;
+    else if (p[0] == 0x48 && p[1] == 0xFF && p[2] == 0x25) len = 7;
+    else break;
+    int32_t disp = 0;
+    memcpy(&disp, p + len - 4, sizeof(disp));
+    void* next = nullptr;
+    memcpy(&next, p + len + disp, sizeof(next));
+    // Stop on a null slot, a target outside any loaded module (e.g. already
+    // redirected by someone else), or a jump inside the same module
+    // (delay-load stub and the like).
+    const HMODULE next_module = next ? ModuleOf(next) : nullptr;
+    if (!next_module || next_module == ModuleOf(fn)) break;
+    fn = next;
   }
-  CloseHandle(snap);
-
-  g_frozen_threads.reserve(ids.size());
-  for (DWORD id : ids) {
-    HANDLE h = OpenThread(
-        THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT,
-        FALSE, id);
-    if (h) g_frozen_threads.push_back(h);  // threads we can't open are skipped
-  }
-
-  // From here on threads get suspended: no allocations of our own.
-  for (HANDLE h : g_frozen_threads) {
-    if (DetourUpdateThread(h) != NO_ERROR) return false;
-  }
-  return true;
+  return fn;
 }
 
-// Replaces `DetourTransactionBegin(); DetourUpdateThread(GetCurrentThread());`
-static void BeginPatch() {
-  for (int attempt = 0; attempt < 3; ++attempt) {
-    DetourTransactionBegin();
-    DetourUpdateThread(GetCurrentThread());
-    if (EnrollOtherThreads()) return;
-    DetourTransactionAbort();  // resumes whatever was already suspended
-    ReleaseFrozenThreads();
-  }
-  // Could not freeze the others: patch like before (current thread only).
-  DetourTransactionBegin();
-  DetourUpdateThread(GetCurrentThread());
-}
-
-// Replaces `DetourTransactionCommit()`; resumes the frozen threads.
-static LONG CommitPatch() {
-  const LONG status = DetourTransactionCommit();
-  ReleaseFrozenThreads();
-  return status;
+// Drop-in replacement for DetourAttach() on every API hook: resolves import
+// thunks first, then attaches. *slot ends up holding the trampoline after a
+// successful DetourTransactionCommit(), as with plain DetourAttach().
+static LONG AttachHook(void** slot, void* detour) {
+  *slot = SkipImportThunk(*slot);
+  return DetourAttach(slot, detour);
 }
 
 // ============================================================
@@ -1368,36 +1332,38 @@ static BOOL WINAPI MyCloseHandle_Ext(HANDLE hObject) {
 static void SetupPortableExtensions(const std::optional<std::wstring>& extensions_dir) {
   ext_portable::InitializeManagedExtensions(extensions_dir);
   if (ext_portable::g_managed.empty()) return;
-  BeginPatch();
-  DetourAttach(reinterpret_cast<LPVOID*>(&RawCreateFileW_Ext),
-               reinterpret_cast<void*>(MyCreateFileW_Ext));
-  DetourAttach(reinterpret_cast<LPVOID*>(&RawGetFileSizeEx_Ext),
-               reinterpret_cast<void*>(MyGetFileSizeEx_Ext));
-  DetourAttach(reinterpret_cast<LPVOID*>(&RawGetFileInformationByHandle_Ext),
-               reinterpret_cast<void*>(MyGetFileInformationByHandle_Ext));
-  DetourAttach(reinterpret_cast<LPVOID*>(&RawSetFilePointerEx_Ext),
-               reinterpret_cast<void*>(MySetFilePointerEx_Ext));
-  DetourAttach(reinterpret_cast<LPVOID*>(&RawReadFile_Ext),
-               reinterpret_cast<void*>(MyReadFile_Ext));
-  DetourAttach(reinterpret_cast<LPVOID*>(&RawCloseHandle_Ext),
-               reinterpret_cast<void*>(MyCloseHandle_Ext));
-  LogDetourStatus(L"SetupPortableExtensions", CommitPatch());
+  DetourTransactionBegin();
+  DetourUpdateThread(GetCurrentThread());
+  AttachHook(reinterpret_cast<void**>(&RawCreateFileW_Ext),
+             reinterpret_cast<void*>(MyCreateFileW_Ext));
+  AttachHook(reinterpret_cast<void**>(&RawGetFileSizeEx_Ext),
+             reinterpret_cast<void*>(MyGetFileSizeEx_Ext));
+  AttachHook(reinterpret_cast<void**>(&RawGetFileInformationByHandle_Ext),
+             reinterpret_cast<void*>(MyGetFileInformationByHandle_Ext));
+  AttachHook(reinterpret_cast<void**>(&RawSetFilePointerEx_Ext),
+             reinterpret_cast<void*>(MySetFilePointerEx_Ext));
+  AttachHook(reinterpret_cast<void**>(&RawReadFile_Ext),
+             reinterpret_cast<void*>(MyReadFile_Ext));
+  AttachHook(reinterpret_cast<void**>(&RawCloseHandle_Ext),
+             reinterpret_cast<void*>(MyCloseHandle_Ext));
+  LogDetourStatus(L"SetupPortableExtensions", DetourTransactionCommit());
 }
 
 // ============================================================
 static void MakeGreen() {
-  BeginPatch();
-  DetourAttach(reinterpret_cast<LPVOID*>(&RawGetComputerNameW),
-               reinterpret_cast<void*>(FakeGetComputerName));
-  DetourAttach(reinterpret_cast<LPVOID*>(&RawGetVolumeInformationW),
-               reinterpret_cast<void*>(FakeGetVolumeInformation));
-  DetourAttach(reinterpret_cast<LPVOID*>(&RawUpdateProcThreadAttribute),
-               reinterpret_cast<void*>(MyUpdateProcThreadAttribute));
-  DetourAttach(reinterpret_cast<LPVOID*>(&RawCryptProtectData),
-               reinterpret_cast<void*>(MyCryptProtectData));
-  DetourAttach(reinterpret_cast<LPVOID*>(&RawCryptUnprotectData),
-               reinterpret_cast<void*>(MyCryptUnprotectData));
-  LogDetourStatus(L"MakeGreen", CommitPatch());
+  DetourTransactionBegin();
+  DetourUpdateThread(GetCurrentThread());
+  AttachHook(reinterpret_cast<void**>(&RawGetComputerNameW),
+             reinterpret_cast<void*>(FakeGetComputerName));
+  AttachHook(reinterpret_cast<void**>(&RawGetVolumeInformationW),
+             reinterpret_cast<void*>(FakeGetVolumeInformation));
+  AttachHook(reinterpret_cast<void**>(&RawUpdateProcThreadAttribute),
+             reinterpret_cast<void*>(MyUpdateProcThreadAttribute));
+  AttachHook(reinterpret_cast<void**>(&RawCryptProtectData),
+             reinterpret_cast<void*>(MyCryptProtectData));
+  AttachHook(reinterpret_cast<void**>(&RawCryptUnprotectData),
+             reinterpret_cast<void*>(MyCryptUnprotectData));
+  LogDetourStatus(L"MakeGreen", DetourTransactionCommit());
 }
 
 // ============================================================
@@ -1751,15 +1717,16 @@ static HRESULT WINAPI MySHGetPropertyStoreForWindow(HWND hwnd, REFIID riid,
 }
 
 static void SetAppId() {
-  BeginPatch();
-  DetourAttach(
-      reinterpret_cast<LPVOID*>(&RawSetCurrentProcessExplicitAppUserModelID),
+  DetourTransactionBegin();
+  DetourUpdateThread(GetCurrentThread());
+  AttachHook(
+      reinterpret_cast<void**>(&RawSetCurrentProcessExplicitAppUserModelID),
       reinterpret_cast<void*>(MySetCurrentProcessExplicitAppUserModelID));
-  DetourAttach(reinterpret_cast<LPVOID*>(&RawSHGetPropertyStoreForWindow),
-               reinterpret_cast<void*>(MySHGetPropertyStoreForWindow));
-  DetourAttach(reinterpret_cast<LPVOID*>(&RawCoCreateInstance),
-               reinterpret_cast<void*>(MyCoCreateInstance));
-  LogDetourStatus(L"SetAppId", CommitPatch());
+  AttachHook(reinterpret_cast<void**>(&RawSHGetPropertyStoreForWindow),
+             reinterpret_cast<void*>(MySHGetPropertyStoreForWindow));
+  AttachHook(reinterpret_cast<void**>(&RawCoCreateInstance),
+             reinterpret_cast<void*>(MyCoCreateInstance));
+  LogDetourStatus(L"SetAppId", DetourTransactionCommit());
 }
 
 // ============================================================
@@ -1972,20 +1939,22 @@ static LSTATUS APIENTRY MyRegOpenKeyExW_Upgrade(HKEY hKey, LPCWSTR lpSubKey,
 
 static void RedirectPolicyBranch() {
   if (GetPolicyKeySuffix().empty()) return;  // policy_key= (empty): no-op
-  BeginPatch();
-  DetourAttach(reinterpret_cast<LPVOID*>(&RawRegOpenKeyExW),
-               reinterpret_cast<void*>(MyRegOpenKeyExW));
-  LogDetourStatus(L"RedirectPolicyBranch", CommitPatch());
+  DetourTransactionBegin();
+  DetourUpdateThread(GetCurrentThread());
+  AttachHook(reinterpret_cast<void**>(&RawRegOpenKeyExW),
+             reinterpret_cast<void*>(MyRegOpenKeyExW));
+  LogDetourStatus(L"RedirectPolicyBranch", DetourTransactionCommit());
 }
 
 static void SuppressFalseUpgradeNotification() {
-  BeginPatch();
-  DetourAttach(reinterpret_cast<LPVOID*>(&RawRegOpenKeyExW_Upgrade),
-               reinterpret_cast<void*>(MyRegOpenKeyExW_Upgrade));
-  DetourAttach(reinterpret_cast<LPVOID*>(&RawRegQueryValueExW),
-               reinterpret_cast<void*>(MyRegQueryValueExW));
+  DetourTransactionBegin();
+  DetourUpdateThread(GetCurrentThread());
+  AttachHook(reinterpret_cast<void**>(&RawRegOpenKeyExW_Upgrade),
+             reinterpret_cast<void*>(MyRegOpenKeyExW_Upgrade));
+  AttachHook(reinterpret_cast<void**>(&RawRegQueryValueExW),
+             reinterpret_cast<void*>(MyRegQueryValueExW));
   LogDetourStatus(L"SuppressFalseUpgradeNotification",
-                  CommitPatch());
+                  DetourTransactionCommit());
 }
 
 // ============================================================
