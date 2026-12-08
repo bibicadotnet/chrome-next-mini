@@ -46,12 +46,11 @@ policy_key=Portable
 ---
 
 ### Dùng extension cài ngoài (`extensions_dir`)
-
+> Tính năng này không hỗ trợ trên [Chrome](https://www.google.com/chrome/)
 1. Tắt trình duyệt (nếu đang mở).
 2. Chép nguyên thư mục giải nén của extension vào thư mục `Extensions` (đã có sẵn từ lần chạy đầu, cạnh `Data`/`Cache`).
 3. Mở lại trình duyệt, extension tự được tải, không cần làm gì thêm.
 
-Tính năng này không hỗ trợ trên [Chrome](https://www.google.com/chrome/)
 ---
 
 ### Cấu hình Policy riêng (`policy_key`)
