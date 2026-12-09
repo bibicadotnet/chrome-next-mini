@@ -1,29 +1,51 @@
 # Chrome++ Next Mini
 
-Bản portable tối giản, dựa trên logic có sẵn từ [Chrome++ Next](https://github.com/Bush2021/chrome_plus). Chỉ giữ tính năng Portable, bỏ phần lớn tính năng nâng cao của bản gốc.
+**English** | [Tiếng Việt](README.vi.md)
 
-## Cài đặt
+A minimal portable build based on the existing logic of [Chrome++ Next](https://github.com/Bush2021/chrome_plus). It keeps only the Portable feature and drops most of the advanced features of the original.
 
-Tải gói `edge_portable-*.zip` tại trang [Releases](https://github.com/bibicadotnet/chrome-next-mini/releases/latest) và giải nén, sau đó làm theo hướng dẫn tương ứng với trình duyệt của bạn:
+## Installation
 
-* **Với Chrome / Chromium / Brave / Helium / Vivaldi / Cốc Cốc / Catsxp / Yandex:**
-  - Chép `chrome++.ini` và `version.dll` vào cùng thư mục chứa file chạy chính (`.exe`) của trình duyệt đó (`chrome.exe`, `brave.exe`, `browser.exe`... tùy trình duyệt).
+Download the `edge_portable-*.zip` package from the [Releases](https://github.com/bibicadotnet/chrome-next-mini/releases/latest) page and extract it, then follow the instructions for your browser:
 
-* **Với Edge:**
-  - Chép `chrome++.ini`, `setdll-x64.exe` và `version.dll` vào cùng thư mục với `msedge.exe`.
-  - Mở PowerShell tại thư mục này và chạy lệnh:
+* **For Chrome / Chromium / Brave / Helium / Vivaldi / Cốc Cốc / Catsxp / Yandex:**
+  - Copy `chrome++.ini` and `version.dll` into the same folder as the browser's main executable (`.exe`) (`chrome.exe`, `brave.exe`, `browser.exe`... depending on the browser).
+
+* **For Edge:**
+  - Copy `chrome++.ini`, `setdll-x64.exe` and `version.dll` into the same folder as `msedge.exe`.
+  - Open PowerShell in that folder and run:
      ```powershell
      .\setdll-x64.exe /d:version.dll msedge.exe
      ```
 
-## Cảnh báo
+## Build from source (Windows)
 
-- Phương pháp patch để chạy ở chế độ di động, Microsoft Defender Antivirus đôi khi có thể nhận diện nhầm nó là một phần mềm độc hại (thường sau 3-7 ngày, khi Microsoft cập nhập dữ liệu, sẽ hết cảnh báo)
-- Các nội dung video, âm thanh có áp dụng kiểm tra bản quyền DRM như Netfix, Spotify sẽ không chạy được.
+Prefer to build `version.dll` yourself instead of downloading the release? Use the included `build_windows.bat`. It performs the same steps as the GitHub Actions workflow.
 
-## Cấu hình chrome++.ini mặc định
+**Requirements:** Windows 10 (version 1803) or newer and an internet connection. Nothing to install by hand: `build_windows.bat` installs whatever is missing (xmake and the Visual Studio Build Tools with MSVC + Windows SDK) using winget, or a direct download if winget is unavailable. The Build Tools are a large download, so the first run can take a while. Accept the UAC prompt if it appears.
 
-Các tuỳ chọn đơn giản nhất có thể
+**Build**
+
+1. [Download](https://github.com/bibicadotnet/chrome-next-mini/archive/main.zip) or clone this repository.
+2. Double-click `build_windows.bat` (or run it from a terminal).
+3. When it finishes, the result is in the `dist\` folder: `version.dll`, `setdll-x64.exe` and `chrome++.ini`. Then follow the [Installation](#installation) steps above. The window stays open when you double-click the script, so you can read the instructions.
+
+Optionally, pass your browser's folder to copy the result there right after the build:
+
+```bat
+build_windows.bat "D:\Chrome\App"
+```
+
+This copies `version.dll` into that folder (an existing one is kept as `version.dll.bak`), and also copies `chrome++.ini` if it is not there yet.
+
+## Warnings
+
+- The patching method used to run in portable mode may occasionally be flagged as malware by Microsoft Defender Antivirus (usually the warning goes away after 3-7 days, once Microsoft updates its definitions).
+- DRM-protected video and audio content, such as Netflix and Spotify, will not play.
+
+## Default chrome++.ini configuration
+
+The simplest options possible:
 
 ```ini
 [general]
@@ -34,44 +56,44 @@ command_line=
 policy_key=Portable
 ```
 
-## Cách cấu hình
+## Configuration
 
-| Tùy chọn | Chức năng |
+| Option | Description |
 | --- | --- |
-| `data_dir`, `cache_dir` | Thư mục lưu dữ liệu và cache |
-| `extensions_dir` | Thư mục chứa các extension cài ngoài (tải thủ công, không qua Store) muốn mang theo khi đổi máy. [Hướng dẫn chi tiết bên dưới](#dùng-extension-cài-ngoài-extensions_dir). |
-| `command_line` | Thêm tham số khởi chạy cho trình duyệt, cách nhau bằng dấu cách, ví dụ `--lang=vi --no-first-run`. |
-| `policy_key` | Đặt tên riêng (ví dụ `Portable`, `v138`) để bản này đọc cấu hình policy ở một nhánh registry riêng, không dùng chung với bản cài đặt gốc hay các bản portable khác. Để trống thì dùng chung nhánh mặc định. [Hướng dẫn chi tiết bên dưới](#cấu-hình-policy-riêng-policy_key). |
+| `data_dir`, `cache_dir` | Folders where data and cache are stored. |
+| `extensions_dir` | Folder for sideloaded extensions (downloaded manually, not from the Store) that you want to carry over when switching machines. [Details below](#using-external-extensions-extensions_dir). |
+| `command_line` | Extra launch arguments for the browser, separated by spaces, e.g. `--lang=vi --no-first-run`. |
+| `policy_key` | Set a custom name (e.g. `Portable`, `v138`) so this build reads its policy settings from its own registry branch, separate from the original installed browser and from other portable copies. Leave empty to use the default shared branch. [Details below](#custom-policy-configuration-policy_key). |
 
 ---
 
-### Dùng extension cài ngoài (`extensions_dir`)
-> Tính năng này không hỗ trợ trên [Chrome](https://www.google.com/chrome/)
-1. Tắt trình duyệt (nếu đang mở).
-2. Chép nguyên thư mục giải nén của extension vào thư mục `Extensions` (đã có sẵn từ lần chạy đầu, cạnh `Data`/`Cache`).
-3. Mở lại trình duyệt, extension tự được tải, không cần làm gì thêm.
+### Using external extensions (`extensions_dir`)
+> This feature is not supported on [Chrome](https://www.google.com/chrome/)
+1. Close the browser (if it is running).
+2. Copy the extracted extension folder into the `Extensions` folder (created on the first run, next to `Data`/`Cache`).
+3. Reopen the browser. The extension is loaded automatically, nothing else to do.
 
 ---
 
-### Cấu hình Policy riêng (`policy_key`)
+### Custom policy configuration (`policy_key`)
 
-Mặc định `policy_key=Portable` được bật sẵn để bản portable đọc cấu hình từ một nhánh registry tách biệt, tránh xung đột với bản cài đặt gốc trên máy.
+By default `policy_key=Portable` is enabled, so the portable build reads its configuration from a separate registry branch and avoids conflicts with the browser installed on your machine.
 
-1. Đặt tên định danh trong `chrome++.ini` (mặc định là `policy_key=Portable`).
+1. Set an identifying name in `chrome++.ini` (the default is `policy_key=Portable`).
 
-2. Tạo một file văn bản đuôi `.reg` (ví dụ `policy.reg`) với nội dung mẫu bên dưới (đổi `Microsoft\Edge_Portable` thành trình duyệt bạn dùng: `Google\Chrome_Portable`, `Chromium_Portable`, `BraveSoftware\Brave_Portable`, `CocCoc_Portable`...):
+2. Create a text file with the `.reg` extension (e.g. `policy.reg`) with the sample content below (change `Microsoft\Edge_Portable` to the browser you use: `Google\Chrome_Portable`, `Chromium_Portable`, `BraveSoftware\Brave_Portable`, `CocCoc_Portable`...):
 
 ```reg
 Windows Registry Editor Version 5.00
 
-; Phục hồi về mặc định
+; Reset to default
 [-HKEY_LOCAL_MACHINE\Software\Policies\Microsoft\Edge_Portable]
-; Cấu hình cài đặt
+; Apply settings
 [HKEY_CURRENT_USER\SOFTWARE\Policies\Microsoft\Edge_Portable]
 "ApplicationBoundEncryptionEnabled"=dword:00000000
 ```
 
-> **Lưu ý:** Tính năng `policy_key` chỉ hỗ trợ các trình duyệt trong danh sách dưới đây:
+> **Note:** `policy_key` only supports the browsers in the list below:
 > * **Microsoft Edge:** `[HKEY_CURRENT_USER\SOFTWARE\Policies\Microsoft\Edge_Portable]`
 > * **Google Chrome:** `[HKEY_CURRENT_USER\SOFTWARE\Policies\Google\Chrome_Portable]`
 > * **Chromium:** `[HKEY_CURRENT_USER\SOFTWARE\Policies\Chromium_Portable]`
@@ -82,6 +104,6 @@ Windows Registry Editor Version 5.00
 > * **Vivaldi:** `[HKEY_CURRENT_USER\SOFTWARE\Policies\Vivaldi_Portable]`
 > * **Yandex Browser:** `[HKEY_CURRENT_USER\SOFTWARE\Policies\YandexBrowser_Portable]`
 >
-> *(Nếu đổi `policy_key` sang tên khác, thay hậu tố `_Portable` bằng `_<tên_mới>` tương ứng).*
+> *(If you change `policy_key` to another name, replace the `_Portable` suffix with `_<new_name>` accordingly).*
 
-3. Nhấp đúp vào file `.reg` vừa tạo để nạp vào Registry, sau đó khởi động lại trình duyệt (kiểm tra tại `edge://policy` hoặc `chrome://policy`). Nếu muốn dùng chung Policy mặc định của hệ thống, chỉ cần để trống `policy_key=`.
+3. Double-click the `.reg` file you just created to load it into the Registry, then restart the browser (check at `edge://policy` or `chrome://policy`). If you want to use the system's default policy instead, just leave it empty: `policy_key=`.
