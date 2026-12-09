@@ -49,7 +49,7 @@ jobs:
           Copy-Item build\release\version.dll  $out\
           Copy-Item build\release\setdll-x64.exe $out\
           Copy-Item chrome++.ini               $out\
-          Get-ChildItem README.md -ErrorAction SilentlyContinue | Copy-Item -Destination $out\
+          Get-ChildItem README*.md -ErrorAction SilentlyContinue | Copy-Item -Destination $out\
           Compress-Archive -Path $out -DestinationPath "$out.zip"
 
       - name: Release
