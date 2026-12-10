@@ -43,39 +43,11 @@ jobs:
           $tag = $env:TAG
           $out = "edge_portable-$tag"
           New-Item -ItemType Directory $out
-          Copy-Item build\vs-x64\MinSizeRel\version.dll  $out\
+          Copy-Item build\vs-x64\MinSizeRel\version.dll $out\
           Copy-Item build\vs-x64\MinSizeRel\setdll-x64.exe $out\
-          Copy-Item chrome++.ini               $out\
+          Copy-Item chrome++.ini $out\
           Get-ChildItem README*.md -ErrorAction SilentlyContinue | Copy-Item -Destination $out\
           Compress-Archive -Path $out -DestinationPath "$out.zip"
-
-      - name: Scan with VirusTotal
-        shell: pwsh
-        env:
-          VT_API_KEY: ${{ secrets.VT_API_KEY }}
-        run: |
-          $files = @(
-            "build\vs-x64\MinSizeRel\version.dll",
-            "edge_portable-$($env:TAG).zip"
-          )
-
-          $body = "### VirusTotal Scan`n"
-          $headers = @{ "x-apikey" = $env:VT_API_KEY }
-
-          foreach ($file in $files) {
-            $name = Split-Path $file -Leaf
-            $sha256 = (Get-FileHash $file -Algorithm SHA256).Hash.ToLower()
-
-            $form = @{ file = Get-Item $file }
-            Invoke-RestMethod -Uri "https://www.virustotal.com/api/v3/files" -Method Post -Headers $headers -Form $form | Out-Null
-
-            $url = "https://www.virustotal.com/gui/file/$sha256"
-            $body += "* **$name**: [$url]($url)`n"
-          }
-
-          "RELEASE_BODY<<EOF" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          $body | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "EOF" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Release
         uses: softprops/action-gh-release@v2
@@ -83,4 +55,33 @@ jobs:
           tag_name: ${{ env.TAG }}
           files: edge_portable-${{ env.TAG }}.zip
           generate_release_notes: true
-          body: ${{ env.RELEASE_BODY }}
+
+      - name: Scan with VirusTotal
+        id: vt
+        uses: crazy-max/ghaction-virustotal@v4
+        with:
+          vt_api_key: ${{ secrets.VT_API_KEY }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          files: |
+            build/vs-x64/MinSizeRel/version.dll
+            edge_portable-${{ env.TAG }}.zip
+
+      - name: Add VirusTotal links to release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VT_ANALYSIS: ${{ steps.vt.outputs.analysis }}
+        run: |
+          $lines = @()
+          foreach ($item in $env:VT_ANALYSIS -split ',') {
+            if ([string]::IsNullOrWhiteSpace($item)) { continue }
+            $idx = $item.IndexOf('=')
+            $file = Split-Path ($item.Substring(0, $idx)) -Leaf
+            $url  = $item.Substring($idx + 1)
+            $lines += "- [$file]($url)"
+          }
+
+          $body = gh release view $env:TAG --json body --jq .body
+          $notes = "$body`n`n### VirusTotal scan`n" + ($lines -join "`n") + "`n"
+          Set-Content -Path notes.md -Value $notes -Encoding utf8
+          gh release edit $env:TAG --notes-file notes.md
