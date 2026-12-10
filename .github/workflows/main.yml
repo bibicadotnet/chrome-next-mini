@@ -50,33 +50,29 @@ jobs:
           Compress-Archive -Path $out -DestinationPath "$out.zip"
 
       - name: Scan with VirusTotal
-        id: vt
-        continue-on-error: true
-        uses: crazy-max/ghaction-virustotal@v4
-        with:
-          vt_api_key: ${{ secrets.VT_API_KEY }}
-          files: |
-            build/vs-x64/MinSizeRel/version.dll
-            edge_portable-${{ env.TAG }}.zip
-
-      - name: Format VirusTotal results
         shell: pwsh
         env:
-          VT_JSON: ${{ steps.vt.outputs.analysis_url }}
+          VT_API_KEY: ${{ secrets.VT_API_KEY }}
         run: |
-          $body = ""
-          if (-not [string]::IsNullOrWhiteSpace($env:VT_JSON)) {
-            try {
-              $urls = $env:VT_JSON | ConvertFrom-Json
-              $body += "### 🛡️ Security Scan (VirusTotal)`n"
-              foreach ($prop in $urls.PSObject.Properties) {
-                $fileName = Split-Path $prop.Name -Leaf
-                $body += "* **$fileName**: [View VirusTotal Analysis]($($prop.Value))`n"
-              }
-            } catch {
-              Write-Warning "Failed to parse VirusTotal output: $_"
-            }
+          $files = @(
+            "build\vs-x64\MinSizeRel\version.dll",
+            "edge_portable-$($env:TAG).zip"
+          )
+
+          $body = "### VirusTotal Scan`n"
+          $headers = @{ "x-apikey" = $env:VT_API_KEY }
+
+          foreach ($file in $files) {
+            $name = Split-Path $file -Leaf
+            $sha256 = (Get-FileHash $file -Algorithm SHA256).Hash.ToLower()
+
+            $form = @{ file = Get-Item $file }
+            Invoke-RestMethod -Uri "https://www.virustotal.com/api/v3/files" -Method Post -Headers $headers -Form $form | Out-Null
+
+            $url = "https://www.virustotal.com/gui/file/$sha256"
+            $body += "* **$name**: [$url]($url)`n"
           }
+
           "RELEASE_BODY<<EOF" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           $body | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "EOF" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
