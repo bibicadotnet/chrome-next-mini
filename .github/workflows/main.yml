@@ -51,6 +51,7 @@ jobs:
 
       - name: Scan with VirusTotal
         id: vt
+        continue-on-error: true
         uses: crazy-max/ghaction-virustotal@v4
         with:
           vt_api_key: ${{ secrets.VT_API_KEY }}
@@ -58,13 +59,32 @@ jobs:
             build/vs-x64/MinSizeRel/version.dll
             edge_portable-${{ env.TAG }}.zip
 
+      - name: Format VirusTotal results
+        shell: pwsh
+        env:
+          VT_JSON: ${{ steps.vt.outputs.analysis_url }}
+        run: |
+          $body = ""
+          if (-not [string]::IsNullOrWhiteSpace($env:VT_JSON)) {
+            try {
+              $urls = $env:VT_JSON | ConvertFrom-Json
+              $body += "### 🛡️ Security Scan (VirusTotal)`n"
+              foreach ($prop in $urls.PSObject.Properties) {
+                $fileName = Split-Path $prop.Name -Leaf
+                $body += "* **$fileName**: [View VirusTotal Analysis]($($prop.Value))`n"
+              }
+            } catch {
+              Write-Warning "Failed to parse VirusTotal output: $_"
+            }
+          }
+          "RELEASE_BODY<<EOF" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $body | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "EOF" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
       - name: Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.TAG }}
           files: edge_portable-${{ env.TAG }}.zip
           generate_release_notes: true
-          body: |
-            ### 🛡️ Security Scan (VirusTotal)
-            * **version.dll:** [View VirusTotal Analysis](${{ fromJson(steps.vt.outputs.analysis_url)['build/vs-x64/MinSizeRel/version.dll'] }})
-            * **edge_portable-${{ env.TAG }}.zip:** [View VirusTotal Analysis](${{ fromJson(steps.vt.outputs.analysis_url)[format('edge_portable-{0}.zip', env.TAG)] }})
+          body: ${{ env.RELEASE_BODY }}
