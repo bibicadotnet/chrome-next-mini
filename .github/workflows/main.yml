@@ -49,18 +49,22 @@ jobs:
           Get-ChildItem README*.md -ErrorAction SilentlyContinue | Copy-Item -Destination $out\
           Compress-Archive -Path $out -DestinationPath "$out.zip"
 
+      - name: Scan with VirusTotal
+        id: vt
+        uses: crazy-max/ghaction-virustotal@v4
+        with:
+          vt_api_key: ${{ secrets.VT_API_KEY }}
+          files: |
+            build/vs-x64/MinSizeRel/version.dll
+            edge_portable-${{ env.TAG }}.zip
+
       - name: Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.TAG }}
           files: edge_portable-${{ env.TAG }}.zip
           generate_release_notes: true
-
-      - name: Scan with VirusTotal
-        uses: crazy-max/ghaction-virustotal@v4
-        with:
-          vt_api_key: ${{ secrets.VT_API_KEY }}
-          update_release_body: true
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          files: |
-            build/vs-x64/MinSizeRel/version.dll
+          body: |
+            ### 🛡️ Security Scan (VirusTotal)
+            * **version.dll:** [View VirusTotal Analysis](${{ fromJson(steps.vt.outputs.analysis_url)['build/vs-x64/MinSizeRel/version.dll'] }})
+            * **edge_portable-${{ env.TAG }}.zip:** [View VirusTotal Analysis](${{ fromJson(steps.vt.outputs.analysis_url)[format('edge_portable-{0}.zip', env.TAG)] }})
