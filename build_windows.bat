@@ -2,22 +2,15 @@
 setlocal EnableExtensions
 
 rem ============================================================
-rem  Chrome++ Next Mini - fully automatic local build on Windows
+rem  Chrome++ Next Mini - automatic local build on Windows (CMake + VC-LTL5, like upstream chrome_plus)
 rem    build_windows.bat                    output in dist\
 rem    build_windows.bat "D:\Chrome\App"    build and copy version.dll there
-rem
-rem  Missing tools are installed automatically: winget, xmake and
-rem  Visual Studio Build Tools (MSVC + Windows SDK). Each one is installed
-rem  with winget first, then downloaded directly if winget fails.
-rem  Detours is downloaded as a zip from GitHub (git is not needed).
-rem  Requires: Windows 10 1803 or newer (curl.exe, tar.exe) + internet.
 rem ============================================================
 
 set "SRC=%~dp0"
 if "%SRC:~-1%"=="\" set "SRC=%SRC:~0,-1%"
 set "TARGET=%~1"
 
-rem Keep the window open at the end only when started by double-click
 set "PAUSE_AT_END="
 echo %cmdcmdline% | findstr /i /c:"%~nx0" >nul
 if not errorlevel 1 set "PAUSE_AT_END=1"
@@ -25,25 +18,20 @@ if not errorlevel 1 set "PAUSE_AT_END=1"
 set "CURL=%SystemRoot%\System32\curl.exe"
 set "TAR=%SystemRoot%\System32\tar.exe"
 set "PS=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -ExecutionPolicy Bypass"
-rem Where tools downloaded directly (without winget) are kept
-set "TOOLS=%LOCALAPPDATA%\chrome-next-mini\tools"
-rem Minimal Visual Studio Build Tools set: MSVC x64 compiler + Windows SDK
-set "VS_ARGS=--passive --wait --norestart --add Microsoft.VisualStudio.Component.VC.CoreBuildTools --add Microsoft.VisualStudio.Component.VC.Tools.x86.x64 --add Microsoft.VisualStudio.Component.Windows11SDK.22621"
+set "VS_ARGS=--passive --wait --norestart --add Microsoft.VisualStudio.Component.VC.CoreBuildTools --add Microsoft.VisualStudio.Component.VC.Tools.x86.x64 --add Microsoft.VisualStudio.Component.VC.CMake.Project --add Microsoft.VisualStudio.Component.Windows11SDK.22621"
 
 if not exist "%CURL%" goto :nocurl
 if not exist "%TAR%" goto :nocurl
 
 echo [1/5] Checking build tools...
-call :find_xmake
 call :find_msvc
-if not defined HAVE_XMAKE call :install_xmake
-if not defined HAVE_XMAKE goto :noxmake
 if not defined HAVE_MSVC call :install_msvc
 if not defined HAVE_MSVC goto :nomsvc
-echo   xmake: OK
-echo   Visual Studio Build Tools: OK
+set "CMAKE_DIR=%VSPATH%\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin"
+if not exist "%CMAKE_DIR%\cmake.exe" goto :nocmake
+set "PATH=%CMAKE_DIR%;%PATH%"
+echo   Visual Studio Build Tools + CMake: OK
 
-rem Path with spaces or parentheses - copy to %TEMP% and build there
 set "WORK=%SRC%"
 echo "%SRC%"| findstr /c:" " /c:"(" /c:")" >nul
 if errorlevel 1 goto :workready
@@ -68,21 +56,20 @@ ren Detours-main detours
 if errorlevel 1 goto :fail
 :detoursok
 
-echo [3/5] xmake f -P . -p windows -a x64 -m release
-call xmake --version
-call xmake f -P . -p windows -a x64 -m release
+echo [3/5] cmake --preset vs
+cmake --preset vs
 if errorlevel 1 goto :fail
 
-echo [4/5] xmake -P . -r
-call xmake -P . -r
-if errorlevel 1 goto :buildfail
+echo [4/5] cmake --build (MinSizeRel)
+cmake --build build\vs-x64 --config MinSizeRel --parallel
+if errorlevel 1 goto :fail
 
 echo [5/5] Packaging dist\
 if exist dist rmdir /s /q dist
 mkdir dist
-copy /y "build\release\version.dll" "dist\" >nul
+copy /y "build\vs-x64\MinSizeRel\version.dll" "dist\" >nul
 if errorlevel 1 goto :fail
-copy /y "build\release\setdll-x64.exe" "dist\" >nul
+copy /y "build\vs-x64\MinSizeRel\setdll-x64.exe" "dist\" >nul
 if errorlevel 1 goto :fail
 copy /y "chrome++.ini" "dist\" >nul
 
@@ -120,21 +107,17 @@ goto :done
 :nocurl
 echo [ERROR] curl.exe or tar.exe not found. Windows 10 version 1803 or newer is required.
 goto :fail
-:noxmake
-echo [ERROR] Could not install xmake automatically. Install it from https://xmake.io and run this script again.
-goto :fail
 :nomsvc
 echo [ERROR] Could not install Visual Studio Build Tools automatically.
 echo         Install it from https://visualstudio.microsoft.com/visual-cpp-build-tools/
-echo         (workload: Desktop development with C++) and run this script again.
+echo         (workload: Desktop development with C++, with "C++ CMake tools for Windows").
+goto :fail
+:nocmake
+echo [ERROR] CMake not found in Visual Studio. Add "C++ CMake tools for Windows" in Visual Studio Installer.
 goto :fail
 :notarget
 echo [ERROR] Target folder does not exist: %TARGET%
 goto :fail
-:buildfail
-echo.
-echo --- .lib files produced (to locate detours.lib) ---
-dir /s /b build\*.lib
 :fail
 echo.
 echo ===== FAILED =====
@@ -149,19 +132,8 @@ pause >nul
 endlocal & exit /b %EXITCODE%
 
 rem ============================================================
-rem  Subroutines. They only set variables and return with exit /b.
+rem  Subroutines.
 rem ============================================================
-
-:find_xmake
-set "HAVE_XMAKE="
-where xmake >nul 2>nul
-if not errorlevel 1 set "HAVE_XMAKE=1"
-if defined HAVE_XMAKE exit /b 0
-rem Copy downloaded earlier by this script
-if exist "%TOOLS%\xmake\xmake.exe" set "PATH=%TOOLS%\xmake;%PATH%"
-where xmake >nul 2>nul
-if not errorlevel 1 set "HAVE_XMAKE=1"
-exit /b 0
 
 :find_msvc
 set "HAVE_MSVC="
@@ -210,33 +182,6 @@ winget --version >nul 2>nul
 if errorlevel 1 exit /b 0
 :winget_ok
 set "HAVE_WINGET=1"
-exit /b 0
-
-:install_xmake
-echo   xmake not found, installing it...
-call :ensure_winget
-if not defined HAVE_WINGET goto :xmake_direct
-winget install --id xmake-io.xmake -e --silent --accept-source-agreements --accept-package-agreements
-call :refresh_path
-call :find_xmake
-if defined HAVE_XMAKE exit /b 0
-echo   winget could not install xmake.
-:xmake_direct
-echo   Downloading xmake from GitHub...
-set "XM_URL="
-"%CURL%" -s -L -o NUL -w "%%{url_effective}" https://github.com/xmake-io/xmake/releases/latest > "%TEMP%\cnm_xmake_url.txt"
-set /p XM_URL=<"%TEMP%\cnm_xmake_url.txt"
-del "%TEMP%\cnm_xmake_url.txt" >nul 2>nul
-if not defined XM_URL exit /b 0
-set "XM_TAG=%XM_URL:*/tag/=%"
-if "%XM_TAG%"=="%XM_URL%" exit /b 0
-if not exist "%TOOLS%" mkdir "%TOOLS%"
-"%CURL%" -L --fail --retry 3 -o "%TOOLS%\xmake.zip" https://github.com/xmake-io/xmake/releases/download/%XM_TAG%/xmake-%XM_TAG%.win64.zip
-if errorlevel 1 exit /b 0
-if exist "%TOOLS%\xmake" rmdir /s /q "%TOOLS%\xmake"
-"%TAR%" -xf "%TOOLS%\xmake.zip" -C "%TOOLS%"
-del "%TOOLS%\xmake.zip" >nul 2>nul
-call :find_xmake
 exit /b 0
 
 :install_msvc

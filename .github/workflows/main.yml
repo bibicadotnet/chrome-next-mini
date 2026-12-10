@@ -20,17 +20,14 @@ jobs:
       - name: Checkout detours
         run: git clone --depth=1 https://github.com/microsoft/detours detours
 
-      - name: Install xmake
-        uses: xmake-io/github-action-setup-xmake@v1
-
       - name: Configure
-        run: xmake f -p windows -a x64 -m release
+        run: cmake --preset vs
 
       - name: Resolve tag
         shell: pwsh
         run: |
           if ("${{ github.event_name }}" -eq "workflow_dispatch") {
-            $ver = (Get-Content xmake.lua | Select-String 'APP_VERSION\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+            $ver = (Get-Content CMakeLists.txt | Select-String 'set\(APP_VERSION\s+"([^"]+)"').Matches[0].Groups[1].Value
             $tag = "v$ver"
           } else {
             $tag = "${{ github.ref_name }}"
@@ -38,7 +35,7 @@ jobs:
           echo "TAG=$tag" >> $env:GITHUB_ENV
 
       - name: Build
-        run: xmake
+        run: cmake --build build/vs-x64 --config MinSizeRel --parallel
 
       - name: Package
         shell: pwsh
@@ -46,8 +43,8 @@ jobs:
           $tag = $env:TAG
           $out = "edge_portable-$tag"
           New-Item -ItemType Directory $out
-          Copy-Item build\release\version.dll  $out\
-          Copy-Item build\release\setdll-x64.exe $out\
+          Copy-Item build\vs-x64\MinSizeRel\version.dll  $out\
+          Copy-Item build\vs-x64\MinSizeRel\setdll-x64.exe $out\
           Copy-Item chrome++.ini               $out\
           Get-ChildItem README*.md -ErrorAction SilentlyContinue | Copy-Item -Destination $out\
           Compress-Archive -Path $out -DestinationPath "$out.zip"
@@ -66,4 +63,4 @@ jobs:
           update_release_body: true
           github_token: ${{ secrets.GITHUB_TOKEN }}
           files: |
-            build/release/version.dll
+            build/vs-x64/MinSizeRel/version.dll

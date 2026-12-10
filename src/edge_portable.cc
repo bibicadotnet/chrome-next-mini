@@ -18,7 +18,6 @@
 #include <new>
 #include <optional>
 #include <ranges>
-#include <sstream>
 #include <span>
 #include <string>
 #include <string_view>
@@ -27,6 +26,21 @@
 #include <vector>
 
 #include "detours.h"
+
+// Lightweight lock (avoids pulling the STL mutex machinery into the DLL).
+struct SrwMutex {
+  SRWLOCK l = SRWLOCK_INIT;
+  void lock() { ::AcquireSRWLockExclusive(&l); }
+  void unlock() { ::ReleaseSRWLockExclusive(&l); }
+};
+
+// Lightweight unsigned -> wstring (avoids std::to_wstring / <charconv> bits).
+static std::wstring UIntToWString(unsigned long v) {
+  wchar_t buf[24];
+  int i = 24;
+  do { buf[--i] = static_cast<wchar_t>(L'0' + v % 10); v /= 10; } while (v);
+  return std::wstring(buf + i, 24 - i);
+}
 
 // ============================================================
 // Forward exports of the real version.dll
@@ -160,16 +174,19 @@ static const wchar_t* const kIniTemplate =
 
 static std::vector<std::pair<std::wstring, std::wstring>> ParseIniTemplate() {
   std::vector<std::pair<std::wstring, std::wstring>> out;
-  std::wstringstream stream{std::wstring(kIniTemplate)};
-  std::wstring line;
-  while (std::getline(stream, line)) {
-    while (!line.empty() && (line.back() == L'\r' || line.back() == L'\n'))
-      line.pop_back();
+  std::wstring_view rest(kIniTemplate);
+  while (!rest.empty()) {
+    const size_t nl = rest.find(L'\n');
+    std::wstring_view line = rest.substr(0, nl);
+    rest = (nl == std::wstring_view::npos) ? std::wstring_view()
+                                           : rest.substr(nl + 1);
+    while (!line.empty() && line.back() == L'\r') line.remove_suffix(1);
     const size_t first = line.find_first_not_of(L" \t");
-    if (first == std::wstring::npos || line[first] == L';') continue;  // blank or comment
+    if (first == std::wstring_view::npos || line[first] == L';') continue;
     const size_t eq = line.find(L'=');
-    if (eq == std::wstring::npos) continue;
-    out.emplace_back(line.substr(0, eq), line.substr(eq + 1));
+    if (eq == std::wstring_view::npos) continue;
+    out.emplace_back(std::wstring(line.substr(0, eq)),
+                     std::wstring(line.substr(eq + 1)));
   }
   return out;
 }
@@ -976,7 +993,7 @@ static bool CreateKeyFileExclusive(const std::wstring& path,
                                    const std::string& content, bool* exists) {
   *exists = false;
   const std::wstring tmp =
-      path + L"." + std::to_wstring(::GetCurrentProcessId()) + L".tmp";
+      path + L"." + UIntToWString(::GetCurrentProcessId()) + L".tmp";
   ::DeleteFileW(tmp.c_str());
   if (!WriteWholeFile(tmp, content, CREATE_NEW)) return false;
   if (::MoveFileExW(tmp.c_str(), path.c_str(), 0)) return true;
@@ -1142,7 +1159,7 @@ struct FakedRead {
   size_t position = 0;
 };
 
-static std::mutex g_faked_mutex;
+static SrwMutex g_faked_mutex;
 static std::unordered_map<HANDLE, FakedRead> g_faked;
 // Lets the hot-path hooks skip the mutex entirely while nothing is faked.
 static std::atomic<size_t> g_faked_count{0};
@@ -1204,7 +1221,7 @@ static HANDLE WINAPI MyCreateFileW_Ext(
 
   ext_portable::FakedRead faked;
   faked.content = ext_portable::BuildInjected(original, info, ext->key_b64);
-  std::lock_guard<std::mutex> lock(ext_portable::g_faked_mutex);
+  std::lock_guard<SrwMutex> lock(ext_portable::g_faked_mutex);
   ext_portable::g_faked[h] = std::move(faked);
   ext_portable::g_faked_count.store(ext_portable::g_faked.size(),
                                     std::memory_order_relaxed);
@@ -1213,7 +1230,7 @@ static HANDLE WINAPI MyCreateFileW_Ext(
 
 static BOOL WINAPI MyGetFileSizeEx_Ext(HANDLE hFile, PLARGE_INTEGER lpFileSize) {
   if (ext_portable::g_faked_count.load(std::memory_order_relaxed) != 0) {
-    std::lock_guard<std::mutex> lock(ext_portable::g_faked_mutex);
+    std::lock_guard<SrwMutex> lock(ext_portable::g_faked_mutex);
     auto it = ext_portable::g_faked.find(hFile);
     if (it != ext_portable::g_faked.end()) {
       if (lpFileSize)
@@ -1229,7 +1246,7 @@ static BOOL WINAPI MyGetFileInformationByHandle_Ext(
   const BOOL result = RawGetFileInformationByHandle_Ext(hFile, lpFileInformation);
   if (result && lpFileInformation &&
       ext_portable::g_faked_count.load(std::memory_order_relaxed) != 0) {
-    std::lock_guard<std::mutex> lock(ext_portable::g_faked_mutex);
+    std::lock_guard<SrwMutex> lock(ext_portable::g_faked_mutex);
     auto it = ext_portable::g_faked.find(hFile);
     if (it != ext_portable::g_faked.end()) {
       const uint64_t size = it->second.content.size();
@@ -1245,7 +1262,7 @@ static BOOL WINAPI MySetFilePointerEx_Ext(HANDLE hFile,
                                           PLARGE_INTEGER lpNewFilePointer,
                                           DWORD dwMoveMethod) {
   if (ext_portable::g_faked_count.load(std::memory_order_relaxed) != 0) {
-    std::lock_guard<std::mutex> lock(ext_portable::g_faked_mutex);
+    std::lock_guard<SrwMutex> lock(ext_portable::g_faked_mutex);
     auto it = ext_portable::g_faked.find(hFile);
     if (it != ext_portable::g_faked.end()) {
       auto& f = it->second;
@@ -1280,7 +1297,7 @@ static BOOL WINAPI MyReadFile_Ext(HANDLE hFile, LPVOID lpBuffer,
                                    LPDWORD lpNumberOfBytesRead,
                                    LPOVERLAPPED lpOverlapped) {
   if (ext_portable::g_faked_count.load(std::memory_order_relaxed) != 0) {
-    std::lock_guard<std::mutex> lock(ext_portable::g_faked_mutex);
+    std::lock_guard<SrwMutex> lock(ext_portable::g_faked_mutex);
     auto it = ext_portable::g_faked.find(hFile);
     if (it != ext_portable::g_faked.end()) {
       auto& f = it->second;
@@ -1317,7 +1334,7 @@ static BOOL WINAPI MyReadFile_Ext(HANDLE hFile, LPVOID lpBuffer,
 
 static BOOL WINAPI MyCloseHandle_Ext(HANDLE hObject) {
   if (ext_portable::g_faked_count.load(std::memory_order_relaxed) != 0) {
-    std::lock_guard<std::mutex> lock(ext_portable::g_faked_mutex);
+    std::lock_guard<SrwMutex> lock(ext_portable::g_faked_mutex);
     if (ext_portable::g_faked.erase(hObject) != 0) {
       ext_portable::g_faked_count.store(ext_portable::g_faked.size(),
                                         std::memory_order_relaxed);
@@ -1808,10 +1825,10 @@ static std::wstring ComputeRunningChromeVersion() {
         reinterpret_cast<const VS_FIXEDFILEINFO*>(data + offset);
     if (info->dwSignature != 0xFEEF04BD) continue;
     if (info->dwFileVersionMS == 0 && info->dwFileVersionLS == 0) return {};
-    return std::to_wstring(HIWORD(info->dwFileVersionMS)) + L'.' +
-           std::to_wstring(LOWORD(info->dwFileVersionMS)) + L'.' +
-           std::to_wstring(HIWORD(info->dwFileVersionLS)) + L'.' +
-           std::to_wstring(LOWORD(info->dwFileVersionLS));
+    return UIntToWString(HIWORD(info->dwFileVersionMS)) + L'.' +
+           UIntToWString(LOWORD(info->dwFileVersionMS)) + L'.' +
+           UIntToWString(HIWORD(info->dwFileVersionLS)) + L'.' +
+           UIntToWString(LOWORD(info->dwFileVersionLS));
   }
   return {};
 }
@@ -1820,9 +1837,9 @@ static std::wstring ComputeRunningChromeVersion() {
 // it resolves rather than caching an empty result. Locked because registry
 // reads arrive from several threads.
 static std::wstring RunningChromeVersion() {
-  static std::mutex mutex;
+  static SrwMutex mutex;
   static std::wstring cached;
-  std::lock_guard<std::mutex> lock(mutex);
+  std::lock_guard<SrwMutex> lock(mutex);
   if (cached.empty()) cached = ComputeRunningChromeVersion();
   return cached;
 }

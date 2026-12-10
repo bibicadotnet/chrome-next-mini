@@ -22,7 +22,7 @@ Tải gói `edge_portable-*.zip` tại trang [Releases](https://github.com/bibic
 
 Muốn tự build `version.dll` thay vì tải bản release? Dùng file `build_windows.bat` có sẵn. File này thực hiện các bước giống hệt workflow GitHub Actions.
 
-**Yêu cầu:** Windows 10 (bản 1803) trở lên và có kết nối internet. Không cần cài gì thủ công: `build_windows.bat` tự cài những gì còn thiếu (xmake và Visual Studio Build Tools gồm MSVC + Windows SDK) bằng winget, hoặc tải trực tiếp nếu không có winget. Build Tools khá nặng nên lần chạy đầu có thể mất một lúc. Nếu hiện hộp thoại UAC thì bấm đồng ý.
+**Yêu cầu:** Windows 10 (bản 1803) trở lên và có kết nối internet. Không cần cài gì thủ công: `build_windows.bat` tự cài những gì còn thiếu (Visual Studio Build Tools gồm MSVC + CMake + Windows SDK) bằng winget, hoặc tải trực tiếp nếu không có winget. Build Tools khá nặng nên lần chạy đầu có thể mất một lúc. Nếu hiện hộp thoại UAC thì bấm đồng ý.
 
 **Cách build**
 

@@ -22,7 +22,7 @@ Download the `edge_portable-*.zip` package from the [Releases](https://github.co
 
 Prefer to build `version.dll` yourself instead of downloading the release? Use the included `build_windows.bat`. It performs the same steps as the GitHub Actions workflow.
 
-**Requirements:** Windows 10 (version 1803) or newer and an internet connection. Nothing to install by hand: `build_windows.bat` installs whatever is missing (xmake and the Visual Studio Build Tools with MSVC + Windows SDK) using winget, or a direct download if winget is unavailable. The Build Tools are a large download, so the first run can take a while. Accept the UAC prompt if it appears.
+**Requirements:** Windows 10 (version 1803) or newer and an internet connection. Nothing to install by hand: `build_windows.bat` installs whatever is missing (the Visual Studio Build Tools with MSVC + CMake + Windows SDK) using winget, or a direct download if winget is unavailable. The Build Tools are a large download, so the first run can take a while. Accept the UAC prompt if it appears.
 
 **Build**
 
