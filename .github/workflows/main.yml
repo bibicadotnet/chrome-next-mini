@@ -9,6 +9,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: windows-latest
@@ -72,16 +76,25 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VT_ANALYSIS: ${{ steps.vt.outputs.analysis }}
         run: |
+          # Parse "path=url,path=url" output into markdown list items
           $lines = @()
           foreach ($item in $env:VT_ANALYSIS -split ',') {
             if ([string]::IsNullOrWhiteSpace($item)) { continue }
-            $idx = $item.IndexOf('=')
+            $idx  = $item.IndexOf('=')
             $file = Split-Path ($item.Substring(0, $idx)) -Leaf
             $url  = $item.Substring($idx + 1)
             $lines += "- [$file]($url)"
           }
 
+          # Wrap the section in HTML comment markers so reruns can replace it
+          $section = "<!-- vt-start -->`n### VirusTotal scan`n" + ($lines -join "`n") + "`n<!-- vt-end -->"
+
           $body = gh release view $env:TAG --json body --jq .body
-          $notes = "$body`n`n### VirusTotal scan`n" + ($lines -join "`n") + "`n"
-          Set-Content -Path notes.md -Value $notes -Encoding utf8
+          if ($null -eq $body) { $body = "" }
+
+          # Remove any previous VirusTotal section before appending the new one
+          $body = [regex]::Replace($body, '(?s)\s*<!-- vt-start -->.*?<!-- vt-end -->', '')
+          $body = $body.TrimEnd() + "`n`n" + $section + "`n"
+
+          Set-Content -Path notes.md -Value $body -Encoding utf8
           gh release edit $env:TAG --notes-file notes.md
