@@ -2318,6 +2318,35 @@ static void ExcludeFromAppContainer(const std::optional<std::wstring>& folder,
   LocalFree(sd);
 }
 
+// The folder belongs to another account (moved from another PC or an older
+// Windows), so only an elevated process can change it. Ask once through UAC;
+// if the user declines, the browser still starts and asks again next launch.
+static void GrantElevated(const std::wstring& dir) {
+  wchar_t sys_dir[MAX_PATH];
+  const UINT length = GetSystemDirectoryW(sys_dir, MAX_PATH);
+  if (length == 0 || length >= MAX_PATH) return;
+  // Full path: never let an elevated launch search the browser folder.
+  const std::wstring icacls = std::wstring(sys_dir, length) + L"\\icacls.exe";
+  // A trailing backslash (drive root) would escape the closing quote.
+  const std::wstring target = dir.back() == L'\\' ? dir + L"." : dir;
+  const std::wstring args =
+      L"\"" + target +
+      L"\" /grant *S-1-15-2-1:(OI)(CI)(RX) *S-1-15-2-2:(OI)(CI)(RX)";
+
+  SHELLEXECUTEINFOW info = {};
+  info.cbSize = sizeof(info);
+  info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+  info.lpVerb = L"runas";
+  info.lpFile = icacls.c_str();
+  info.lpParameters = args.c_str();
+  info.nShow = SW_HIDE;
+  if (ShellExecuteExW(&info) && info.hProcess) {
+    // The browser must not start before the grant is in place.
+    WaitForSingleObject(info.hProcess, INFINITE);
+    CloseHandle(info.hProcess);
+  }
+}
+
 // Best-effort: on any failure the browser still starts as before.
 static void EnsureAppContainerAccess() {
   const std::wstring exe = GetExePath();
@@ -2369,7 +2398,9 @@ static void EnsureAppContainerAccess() {
         const DWORD error = SetNamedSecurityInfoW(
             dir.data(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr,
             nullptr, merged, nullptr);
-        if (error != ERROR_SUCCESS)
+        if (error == ERROR_ACCESS_DENIED)
+          GrantElevated(dir);
+        else if (error != ERROR_SUCCESS)
           OutputDebugStringW(
               L"chrome++ mini: granting AppContainer access failed\n");
         LocalFree(merged);
