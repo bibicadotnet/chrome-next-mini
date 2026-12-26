@@ -2089,6 +2089,63 @@ static std::optional<std::wstring> GetSwitchValue(LPCWSTR param,
   return std::nullopt;
 }
 
+// ============================================================
+// When renderers run outside AppContainer (the browser folder could not be
+// granted access), a RendererAppContainerEnabled=1 policy would force it back
+// on and blank every page. Report that policy as 0 to this process only; the
+// registry itself is never written.
+// ============================================================
+static void ZeroAppContainerPolicy(LPCWSTR name, const DWORD* type,
+                                   BYTE* data, const DWORD* size) {
+  if (!name || lstrcmpiW(name, L"RendererAppContainerEnabled") != 0) return;
+  if (type && *type != REG_DWORD) return;
+  if (!data || !size || *size != sizeof(DWORD)) return;
+  std::memset(data, 0, sizeof(DWORD));
+}
+
+static auto RawRegQueryValueExW_AC = RegQueryValueExW;
+static auto RawRegEnumValueW_AC = RegEnumValueW;
+
+static LSTATUS APIENTRY MyRegQueryValueExW_AC(HKEY key, LPCWSTR name,
+                                              LPDWORD reserved, LPDWORD type,
+                                              LPBYTE data, LPDWORD size) {
+  const LSTATUS status =
+      RawRegQueryValueExW_AC(key, name, reserved, type, data, size);
+  if (status == ERROR_SUCCESS) ZeroAppContainerPolicy(name, type, data, size);
+  return status;
+}
+
+// Chromium's policy loader enumerates the values of the policy key.
+static LSTATUS APIENTRY MyRegEnumValueW_AC(HKEY key, DWORD index, LPWSTR name,
+                                           LPDWORD name_size, LPDWORD reserved,
+                                           LPDWORD type, LPBYTE data,
+                                           LPDWORD size) {
+  const LSTATUS status = RawRegEnumValueW_AC(key, index, name, name_size,
+                                             reserved, type, data, size);
+  if (status == ERROR_SUCCESS) ZeroAppContainerPolicy(name, type, data, size);
+  return status;
+}
+
+static void OverrideAppContainerPolicy() {
+  DetourTransactionBegin();
+  DetourUpdateThread(GetCurrentThread());
+  AttachHook(reinterpret_cast<void**>(&RawRegQueryValueExW_AC),
+             reinterpret_cast<void*>(MyRegQueryValueExW_AC));
+  AttachHook(reinterpret_cast<void**>(&RawRegEnumValueW_AC),
+             reinterpret_cast<void*>(MyRegEnumValueW_AC));
+  LogDetourStatus(L"OverrideAppContainerPolicy", DetourTransactionCommit());
+}
+
+// True when the launcher put RendererAppContainer in --disable-features.
+static bool IsRendererAppContainerDisabled(LPCWSTR param) {
+  const std::wstring list =
+      L"," + GetSwitchValue(param, L"--disable-features").value_or(L"") + L",";
+  return list.find(L",RendererAppContainer,") != std::wstring::npos;
+}
+
+// Set by EnsureAppContainerAccess(), read by GetCommand().
+static bool g_disable_renderer_appcontainer = false;
+
 static std::wstring GetCommand(LPWSTR param) {
   const Config& config = GetConfig();
 
@@ -2150,6 +2207,8 @@ static std::wstring GetCommand(LPWSTR param) {
   // load inside sandboxed sub-processes.
   if (!combined_disable.empty()) combined_disable += L',';
   combined_disable += L"OutdatedBuildDetector,WinSboxNoFakeGdiInit";
+  if (g_disable_renderer_appcontainer)
+    combined_disable += L",RendererAppContainer";
   final_args.emplace_back(L"--disable-features=" + combined_disable);
 
   if (!combined_enable.empty())
@@ -2318,9 +2377,34 @@ static void ExcludeFromAppContainer(const std::optional<std::wstring>& folder,
   LocalFree(sd);
 }
 
-// The folder belongs to another account (moved from another PC or an older
-// Windows), so only an elevated process can change it. Ask once through UAC;
-// if the user declines, the browser still starts and asks again next launch.
+// True only when "runas" is sure to elevate without any dialog: the user is an
+// administrator running with a filtered token, and UAC is set to elevate
+// administrators without prompting ("Never notify").
+static bool CanElevateSilently() {
+  DWORD behavior = 0;
+  DWORD size = sizeof(behavior);
+  if (RegGetValueW(
+          HKEY_LOCAL_MACHINE,
+          L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
+          L"ConsentPromptBehaviorAdmin", RRF_RT_REG_DWORD, nullptr, &behavior,
+          &size) != ERROR_SUCCESS ||
+      behavior != 0)
+    return false;
+
+  HANDLE token = nullptr;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
+  TOKEN_ELEVATION_TYPE type = TokenElevationTypeDefault;
+  DWORD length = 0;
+  const bool limited =
+      GetTokenInformation(token, TokenElevationType, &type, sizeof(type),
+                          &length) &&
+      type == TokenElevationTypeLimited;
+  CloseHandle(token);
+  return limited;
+}
+
+// Changes the ACL through an elevated icacls. Call only after
+// CanElevateSilently().
 static void GrantElevated(const std::wstring& dir) {
   wchar_t sys_dir[MAX_PATH];
   const UINT length = GetSystemDirectoryW(sys_dir, MAX_PATH);
@@ -2398,15 +2482,31 @@ static void EnsureAppContainerAccess() {
         const DWORD error = SetNamedSecurityInfoW(
             dir.data(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr,
             nullptr, merged, nullptr);
-        if (error == ERROR_ACCESS_DENIED)
+        if (error == ERROR_SUCCESS) {
+          missing = false;
+        } else if (error == ERROR_ACCESS_DENIED && CanElevateSilently()) {
           GrantElevated(dir);
-        else if (error != ERROR_SUCCESS)
+          // Trust the result only after reading the exe's ACL again.
+          PACL now = nullptr;
+          PSECURITY_DESCRIPTOR now_sd = nullptr;
+          if (GetNamedSecurityInfoW(exe.c_str(), SE_FILE_OBJECT,
+                                    DACL_SECURITY_INFORMATION, nullptr,
+                                    nullptr, &now, nullptr,
+                                    &now_sd) == ERROR_SUCCESS) {
+            missing = now && (!HasAllowAce(now, sids[0]) ||
+                              !HasAllowAce(now, sids[1]));
+            LocalFree(now_sd);
+          }
+        } else
           OutputDebugStringW(
               L"chrome++ mini: granting AppContainer access failed\n");
         LocalFree(merged);
       }
       LocalFree(sd);
     }
+    // Still not granted (folder owned by another account, ...): run renderers
+    // outside AppContainer this time; never show a UAC prompt.
+    g_disable_renderer_appcontainer = missing;
   }
   for (PSID sid : sids)
     if (sid) LocalFree(sid);
@@ -2446,6 +2546,7 @@ static int Loader() {
       SetAppId();
       MakeGreen();
       RedirectPolicyBranch();
+      if (IsRendererAppContainerDisabled(param)) OverrideAppContainerPolicy();
       SuppressFalseUpgradeNotification();
       SetupPortableExtensions(GetConfig().extensions_dir);
     }
