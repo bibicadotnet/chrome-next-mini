@@ -6,6 +6,8 @@
 #include <propkey.h>
 #include <shobjidl.h>
 #include <intrin.h>
+#include <aclapi.h>
+#include <sddl.h>
 
 #include <algorithm>
 #include <array>
@@ -2232,6 +2234,154 @@ static void Portable(LPWSTR param) {
 }
 
 // ============================================================
+// Renderer AppContainer: sandboxed renderers can only load the browser's
+// files if the install folder grants read+execute to the two "application
+// packages" groups. Program Files has both by default; an unpacked portable
+// folder usually has neither, which leaves every page blank.
+// ============================================================
+static bool HasAllowAce(PACL dacl, PSID sid) {
+  constexpr DWORD kNeeded = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+  for (DWORD i = 0; i < dacl->AceCount; ++i) {
+    void* ace = nullptr;
+    if (!GetAce(dacl, i, &ace)) continue;
+    auto* allowed = static_cast<ACCESS_ALLOWED_ACE*>(ace);
+    if (allowed->Header.AceType != ACCESS_ALLOWED_ACE_TYPE) continue;
+    if (allowed->Header.AceFlags & INHERIT_ONLY_ACE) continue;
+    if (EqualSid(sid, &allowed->SidStart) &&
+        (allowed->Mask & kNeeded) == kNeeded)
+      return true;
+  }
+  return false;
+}
+
+// data_dir, cache_dir and extensions_dir must not receive the grant. When one
+// of them lies inside the browser folder, stop it inheriting from its parent
+// and drop the two groups from it.
+static void ExcludeFromAppContainer(const std::optional<std::wstring>& folder,
+                                    PSID const (&sids)[2]) {
+  if (!folder) return;
+  const std::wstring prefix = GetAppDir() + L"\\";
+  if (folder->size() <= prefix.size() ||
+      _wcsnicmp(folder->c_str(), prefix.c_str(), prefix.size()) != 0)
+    return;  // outside the browser folder: nothing is inherited
+
+  // It may not exist yet on first launch; create it so it can be protected
+  // before the browser fills it.
+  std::wstring path = *folder;
+  for (size_t pos = prefix.size();
+       (pos = path.find(L'\\', pos)) != std::wstring::npos; ++pos)
+    CreateDirectoryW(path.substr(0, pos).c_str(), nullptr);
+  CreateDirectoryW(path.c_str(), nullptr);
+
+  PACL dacl = nullptr;
+  PSECURITY_DESCRIPTOR sd = nullptr;
+  if (GetNamedSecurityInfoW(path.c_str(), SE_FILE_OBJECT,
+                            DACL_SECURITY_INFORMATION, nullptr, nullptr, &dacl,
+                            nullptr, &sd) != ERROR_SUCCESS)
+    return;
+  SECURITY_DESCRIPTOR_CONTROL control = 0;
+  DWORD revision = 0;
+  GetSecurityDescriptorControl(sd, &control, &revision);
+
+  if (dacl) {
+    std::vector<DWORD> buffer(dacl->AclSize / sizeof(DWORD) + 1);
+    PACL kept = reinterpret_cast<PACL>(buffer.data());
+    bool ok = InitializeAcl(
+        kept, static_cast<DWORD>(buffer.size() * sizeof(DWORD)),
+        dacl->AclRevision);
+    bool removed = false;
+    for (DWORD i = 0; ok && i < dacl->AceCount; ++i) {
+      void* ace = nullptr;
+      if (!GetAce(dacl, i, &ace)) {
+        ok = false;
+        break;
+      }
+      auto* entry = static_cast<ACCESS_ALLOWED_ACE*>(ace);
+      if (entry->Header.AceType == ACCESS_ALLOWED_ACE_TYPE &&
+          (EqualSid(sids[0], &entry->SidStart) ||
+           EqualSid(sids[1], &entry->SidStart))) {
+        removed = true;
+        continue;
+      }
+      entry->Header.AceFlags &= ~INHERITED_ACE;  // becomes an own entry
+      ok = AddAce(kept, dacl->AclRevision, MAXDWORD, ace,
+                  entry->Header.AceSize);
+    }
+    // Already protected and clean: write nothing.
+    if (ok && (removed || !(control & SE_DACL_PROTECTED))) {
+      SetNamedSecurityInfoW(
+          path.data(), SE_FILE_OBJECT,
+          DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+          nullptr, nullptr, kept, nullptr);
+    }
+  }
+  LocalFree(sd);
+}
+
+// Best-effort: on any failure the browser still starts as before.
+static void EnsureAppContainerAccess() {
+  const std::wstring exe = GetExePath();
+  std::wstring dir = GetAppDir();
+  if (exe.empty() || dir.empty()) return;
+
+  PSID sids[2] = {};
+  if (ConvertStringSidToSidW(L"S-1-15-2-1", &sids[0]) &&
+      ConvertStringSidToSidW(L"S-1-15-2-2", &sids[1])) {
+    // Before the grant, and on every launch: the ini may have changed since.
+    const Config& config = GetConfig();
+    ExcludeFromAppContainer(config.user_data_dir, sids);
+    ExcludeFromAppContainer(config.disk_cache_dir, sids);
+    ExcludeFromAppContainer(config.extensions_dir, sids);
+
+    // Checking the exe (not the folder) costs one read per launch and also
+    // notices replaced files that did not inherit the folder's entries.
+    PACL dacl = nullptr;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    bool missing = false;
+    if (GetNamedSecurityInfoW(exe.c_str(), SE_FILE_OBJECT,
+                              DACL_SECURITY_INFORMATION, nullptr, nullptr,
+                              &dacl, nullptr, &sd) == ERROR_SUCCESS) {
+      // A null DACL already allows everyone.
+      missing = dacl && (!HasAllowAce(dacl, sids[0]) ||
+                         !HasAllowAce(dacl, sids[1]));
+      LocalFree(sd);
+    }
+
+    dacl = nullptr;
+    sd = nullptr;
+    if (missing &&
+        GetNamedSecurityInfoW(dir.c_str(), SE_FILE_OBJECT,
+                              DACL_SECURITY_INFORMATION, nullptr, nullptr,
+                              &dacl, nullptr, &sd) == ERROR_SUCCESS) {
+      EXPLICIT_ACCESSW access[2] = {};
+      for (int i = 0; i < 2; ++i) {
+        access[i].grfAccessPermissions =
+            FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+        access[i].grfAccessMode = GRANT_ACCESS;
+        access[i].grfInheritance = SUB_CONTAINERS_AND_OBJECTS_INHERIT;
+        access[i].Trustee.TrusteeForm = TRUSTEE_IS_SID;
+        access[i].Trustee.ptstrName = static_cast<LPWSTR>(sids[i]);
+      }
+      PACL merged = nullptr;
+      // A null DACL must stay null: merging into it would remove access.
+      if (dacl && SetEntriesInAclW(2, access, dacl, &merged) == ERROR_SUCCESS) {
+        // Also propagates the inheritable entries to existing children.
+        const DWORD error = SetNamedSecurityInfoW(
+            dir.data(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr,
+            nullptr, merged, nullptr);
+        if (error != ERROR_SUCCESS)
+          OutputDebugStringW(
+              L"chrome++ mini: granting AppContainer access failed\n");
+        LocalFree(merged);
+      }
+      LocalFree(sd);
+    }
+  }
+  for (PSID sid : sids)
+    if (sid) LocalFree(sid);
+}
+
+// ============================================================
 // Entry point hook — mirrors chrome++.cc / portable.cc
 // ============================================================
 using Startup = int (*)();
@@ -2253,6 +2403,7 @@ static int Loader() {
     if (relaunch) SyncIniWithTemplate();
     // Read chrome++.ini once, before any hook is attached.
     GetConfig();
+    if (relaunch) EnsureAppContainerAccess();
     if (relaunch) {
       // First launch: relaunch with portable args. Returns only on failure,
       // in which case the stock browser runs with no hooks at all.
