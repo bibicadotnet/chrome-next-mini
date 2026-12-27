@@ -2405,17 +2405,17 @@ static bool CanElevateSilently() {
 
 // Changes the ACL through an elevated icacls. Call only after
 // CanElevateSilently().
-static void GrantElevated(const std::wstring& dir) {
+static void GrantElevated(const std::wstring& path, bool inherit) {
   wchar_t sys_dir[MAX_PATH];
   const UINT length = GetSystemDirectoryW(sys_dir, MAX_PATH);
   if (length == 0 || length >= MAX_PATH) return;
   // Full path: never let an elevated launch search the browser folder.
   const std::wstring icacls = std::wstring(sys_dir, length) + L"\\icacls.exe";
   // A trailing backslash (drive root) would escape the closing quote.
-  const std::wstring target = dir.back() == L'\\' ? dir + L"." : dir;
-  const std::wstring args =
-      L"\"" + target +
-      L"\" /grant *S-1-15-2-1:(OI)(CI)(RX) *S-1-15-2-2:(OI)(CI)(RX)";
+  const std::wstring target = path.back() == L'\\' ? path + L"." : path;
+  const std::wstring rights = inherit ? L":(OI)(CI)(RX)" : L":(RX)";
+  const std::wstring args = L"\"" + target + L"\" /grant *S-1-15-2-1" + rights +
+                            L" *S-1-15-2-2" + rights;
 
   SHELLEXECUTEINFOW info = {};
   info.cbSize = sizeof(info);
@@ -2431,10 +2431,108 @@ static void GrantElevated(const std::wstring& dir) {
   }
 }
 
+// Browser version folders are named a.b.c.d, e.g. 159.0.4402.78.
+static bool IsVersionName(std::wstring_view name) {
+  int dots = 0;
+  bool digit = false;
+  for (const wchar_t c : name) {
+    if (c >= L'0' && c <= L'9') {
+      digit = true;
+    } else if (c == L'.' && digit) {
+      ++dots;
+      digit = false;
+    } else {
+      return false;
+    }
+  }
+  return dots == 3 && digit;
+}
+
+// True when the path has both groups; grants what is missing otherwise.
+// Never shows a UAC prompt.
+static bool EnsureGrant(std::wstring path, bool inherit,
+                        PSID const (&sids)[2]) {
+  const auto granted = [&path, &sids] {
+    PACL dacl = nullptr;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (GetNamedSecurityInfoW(path.c_str(), SE_FILE_OBJECT,
+                              DACL_SECURITY_INFORMATION, nullptr, nullptr,
+                              &dacl, nullptr, &sd) != ERROR_SUCCESS)
+      return false;
+    // A null DACL already allows everyone.
+    const bool ok = !dacl || (HasAllowAce(dacl, sids[0]) &&
+                              HasAllowAce(dacl, sids[1]));
+    LocalFree(sd);
+    return ok;
+  };
+  if (granted()) return true;
+
+  PACL dacl = nullptr;
+  PSECURITY_DESCRIPTOR sd = nullptr;
+  if (GetNamedSecurityInfoW(path.c_str(), SE_FILE_OBJECT,
+                            DACL_SECURITY_INFORMATION, nullptr, nullptr, &dacl,
+                            nullptr, &sd) != ERROR_SUCCESS)
+    return false;
+  EXPLICIT_ACCESSW access[2] = {};
+  for (int i = 0; i < 2; ++i) {
+    access[i].grfAccessPermissions = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+    access[i].grfAccessMode = GRANT_ACCESS;
+    access[i].grfInheritance =
+        inherit ? SUB_CONTAINERS_AND_OBJECTS_INHERIT : NO_INHERITANCE;
+    access[i].Trustee.TrusteeForm = TRUSTEE_IS_SID;
+    access[i].Trustee.ptstrName = static_cast<LPWSTR>(sids[i]);
+  }
+  PACL merged = nullptr;
+  DWORD error = SetEntriesInAclW(2, access, dacl, &merged);
+  if (error == ERROR_SUCCESS) {
+    // Also propagates inheritable entries to existing children.
+    error = SetNamedSecurityInfoW(path.data(), SE_FILE_OBJECT,
+                                  DACL_SECURITY_INFORMATION, nullptr, nullptr,
+                                  merged, nullptr);
+    LocalFree(merged);
+  }
+  LocalFree(sd);
+  if (error == ERROR_ACCESS_DENIED && CanElevateSilently())
+    GrantElevated(path, inherit);
+  return granted();
+}
+
+// Grants the browser's own files only. False when anything is still missing.
+static bool GrantBrowserFiles(const std::wstring& dir, const std::wstring& exe,
+                              PSID const (&sids)[2]) {
+  // Default layout: the exe sits inside the version folder, which holds
+  // nothing but the browser.
+  if (IsVersionName(std::wstring_view(dir).substr(dir.find_last_of(L'\\') + 1)))
+    return EnsureGrant(dir, true, sids) && EnsureGrant(exe, false, sids);
+
+  // Exe moved one level up: other files may sit beside it. Grant the folder
+  // itself (not inherited), each version folder, and each exe and dll.
+  if (!EnsureGrant(dir, false, sids)) return false;
+  const std::wstring prefix = dir.back() == L'\\' ? dir : dir + L"\\";
+  WIN32_FIND_DATAW data;
+  const HANDLE find = FindFirstFileW((prefix + L"*").c_str(), &data);
+  if (find == INVALID_HANDLE_VALUE) return false;
+  bool ok = true;
+  do {
+    const std::wstring_view name = data.cFileName;
+    if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+      if (IsVersionName(name))
+        ok = EnsureGrant(prefix + data.cFileName, true, sids);
+    } else if (name.size() > 4) {
+      const wchar_t* extension = data.cFileName + name.size() - 4;
+      if (lstrcmpiW(extension, L".exe") == 0 ||
+          lstrcmpiW(extension, L".dll") == 0)
+        ok = EnsureGrant(prefix + data.cFileName, false, sids);
+    }
+  } while (ok && FindNextFileW(find, &data));
+  FindClose(find);
+  return ok;
+}
+
 // Best-effort: on any failure the browser still starts as before.
 static void EnsureAppContainerAccess() {
   const std::wstring exe = GetExePath();
-  std::wstring dir = GetAppDir();
+  const std::wstring dir = GetAppDir();
   if (exe.empty() || dir.empty()) return;
 
   PSID sids[2] = {};
@@ -2446,67 +2544,9 @@ static void EnsureAppContainerAccess() {
     ExcludeFromAppContainer(config.disk_cache_dir, sids);
     ExcludeFromAppContainer(config.extensions_dir, sids);
 
-    // Checking the exe (not the folder) costs one read per launch and also
-    // notices replaced files that did not inherit the folder's entries.
-    PACL dacl = nullptr;
-    PSECURITY_DESCRIPTOR sd = nullptr;
-    bool missing = false;
-    if (GetNamedSecurityInfoW(exe.c_str(), SE_FILE_OBJECT,
-                              DACL_SECURITY_INFORMATION, nullptr, nullptr,
-                              &dacl, nullptr, &sd) == ERROR_SUCCESS) {
-      // A null DACL already allows everyone.
-      missing = dacl && (!HasAllowAce(dacl, sids[0]) ||
-                         !HasAllowAce(dacl, sids[1]));
-      LocalFree(sd);
-    }
-
-    dacl = nullptr;
-    sd = nullptr;
-    if (missing &&
-        GetNamedSecurityInfoW(dir.c_str(), SE_FILE_OBJECT,
-                              DACL_SECURITY_INFORMATION, nullptr, nullptr,
-                              &dacl, nullptr, &sd) == ERROR_SUCCESS) {
-      EXPLICIT_ACCESSW access[2] = {};
-      for (int i = 0; i < 2; ++i) {
-        access[i].grfAccessPermissions =
-            FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
-        access[i].grfAccessMode = GRANT_ACCESS;
-        access[i].grfInheritance = SUB_CONTAINERS_AND_OBJECTS_INHERIT;
-        access[i].Trustee.TrusteeForm = TRUSTEE_IS_SID;
-        access[i].Trustee.ptstrName = static_cast<LPWSTR>(sids[i]);
-      }
-      PACL merged = nullptr;
-      // A null DACL must stay null: merging into it would remove access.
-      if (dacl && SetEntriesInAclW(2, access, dacl, &merged) == ERROR_SUCCESS) {
-        // Also propagates the inheritable entries to existing children.
-        const DWORD error = SetNamedSecurityInfoW(
-            dir.data(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr,
-            nullptr, merged, nullptr);
-        if (error == ERROR_SUCCESS) {
-          missing = false;
-        } else if (error == ERROR_ACCESS_DENIED && CanElevateSilently()) {
-          GrantElevated(dir);
-          // Trust the result only after reading the exe's ACL again.
-          PACL now = nullptr;
-          PSECURITY_DESCRIPTOR now_sd = nullptr;
-          if (GetNamedSecurityInfoW(exe.c_str(), SE_FILE_OBJECT,
-                                    DACL_SECURITY_INFORMATION, nullptr,
-                                    nullptr, &now, nullptr,
-                                    &now_sd) == ERROR_SUCCESS) {
-            missing = now && (!HasAllowAce(now, sids[0]) ||
-                              !HasAllowAce(now, sids[1]));
-            LocalFree(now_sd);
-          }
-        } else
-          OutputDebugStringW(
-              L"chrome++ mini: granting AppContainer access failed\n");
-        LocalFree(merged);
-      }
-      LocalFree(sd);
-    }
     // Still not granted (folder owned by another account, ...): run renderers
-    // outside AppContainer this time; never show a UAC prompt.
-    g_disable_renderer_appcontainer = missing;
+    // outside AppContainer this time.
+    g_disable_renderer_appcontainer = !GrantBrowserFiles(dir, exe, sids);
   }
   for (PSID sid : sids)
     if (sid) LocalFree(sid);
