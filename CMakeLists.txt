@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.29)
 
-set(APP_VERSION "1.1.4")
+set(APP_VERSION "1.1.5")
 
 set(
   CMAKE_MSVC_RUNTIME_LIBRARY
