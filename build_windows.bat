@@ -228,13 +228,15 @@ set "SZ="
 if exist "%ProgramFiles%\7-Zip\7z.exe" set "SZ=%ProgramFiles%\7-Zip\7z.exe"
 if not defined SZ for /f "delims=" %%I in ('where 7z.exe 2^>nul') do if not defined SZ set "SZ=%%I"
 if defined SZ exit /b 0
-echo   Downloading 7z.exe + 7z.dll...
+echo   Downloading 7-Zip 26.07...
 if not exist "%WORK%\7z" mkdir "%WORK%\7z"
-"%CURL%" -sSfL --retry 3 -o "%WORK%\7z\7z.exe" "https://zalo.bibica.net/setup/7z.exe"
+"%CURL%" -sSfL --retry 3 -o "%WORK%\7z\7z.msi" "https://github.com/ip7z/7zip/releases/download/26.07/7z2607-x64.msi"
 if errorlevel 1 exit /b 1
-"%CURL%" -sSfL --retry 3 -o "%WORK%\7z\7z.dll" "https://zalo.bibica.net/setup/7z.dll"
+call :verify "%WORK%\7z\7z.msi" 0b3eed0aafd44d1a22052d84f487ab563fc05ba46260c3181436f2b9f4c3b82b
 if errorlevel 1 exit /b 1
-set "SZ=%WORK%\7z\7z.exe"
+start /wait "" msiexec.exe /a "%WORK%\7z\7z.msi" /qn TARGETDIR="%WORK%\7z\x"
+set "SZ=%WORK%\7z\x\Files\7-Zip\7z.exe"
+if not exist "%SZ%" exit /b 1
 exit /b 0
 
 rem Fixed links + SHA256, curl + 7-Zip + msiexec only
