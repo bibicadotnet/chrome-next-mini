@@ -45,6 +45,12 @@ void* operator new(size_t size) {
   return memory;
 }
 
+// Without this the CRT's nothrow new is linked in. It has a try/catch, which
+// brings the whole C++ exception runtime with it.
+void* operator new(size_t size, const std::nothrow_t&) noexcept {
+  return std::malloc(size ? size : 1);
+}
+
 void operator delete(void* memory) noexcept {
   std::free(memory);
 }
