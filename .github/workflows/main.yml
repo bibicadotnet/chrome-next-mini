@@ -15,31 +15,32 @@ concurrency:
 
 jobs:
   build:
-    runs-on: windows-latest
+    runs-on: windows-2022
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Checkout detours
-        run: git clone --depth=1 https://github.com/microsoft/detours detours
-
-      - name: Configure
-        run: cmake --preset vs
-
       - name: Resolve tag
         shell: pwsh
         run: |
           if ("${{ github.event_name }}" -eq "workflow_dispatch") {
-            $ver = (Get-Content CMakeLists.txt | Select-String 'set\(APP_VERSION\s+"([^"]+)"').Matches[0].Groups[1].Value
+            $ver = (Get-Content build_windows.bat | Select-String '^set "APP_VERSION=([^"]+)"').Matches[0].Groups[1].Value
             $tag = "v$ver"
           } else {
             $tag = "${{ github.ref_name }}"
           }
           echo "TAG=$tag" >> $env:GITHUB_ENV
 
+      - name: Cache toolchain
+        uses: actions/cache@v4
+        with:
+          path: .toolchain
+          key: toolchain-${{ hashFiles('build_windows.bat') }}
+
       - name: Build
-        run: cmake --build build/vs-x64 --config MinSizeRel --parallel
+        shell: cmd
+        run: call build_windows.bat
 
       - name: Package
         shell: pwsh
@@ -47,9 +48,7 @@ jobs:
           $tag = $env:TAG
           $out = "edge_portable-$tag"
           New-Item -ItemType Directory $out
-          Copy-Item build\vs-x64\MinSizeRel\version.dll $out\
-          Copy-Item build\vs-x64\MinSizeRel\setdll-x64.exe $out\
-          Copy-Item chrome++.ini $out\
+          Copy-Item dist\* $out\
           Get-ChildItem README*.md -ErrorAction SilentlyContinue | Copy-Item -Destination $out\
           Compress-Archive -Path $out -DestinationPath "$out.zip"
 
@@ -67,7 +66,7 @@ jobs:
           vt_api_key: ${{ secrets.VT_API_KEY }}
           github_token: ${{ secrets.GITHUB_TOKEN }}
           files: |
-            build/vs-x64/MinSizeRel/version.dll
+            dist/version.dll
             edge_portable-${{ env.TAG }}.zip
 
       - name: Add VirusTotal links to release
@@ -89,8 +88,7 @@ jobs:
           # Wrap the section in HTML comment markers so reruns can replace it
           $section = "<!-- vt-start -->`n### VirusTotal scan`n" + ($lines -join "`n") + "`n<!-- vt-end -->"
 
-          $body = gh release view $env:TAG --json body --jq .body
-          if ($null -eq $body) { $body = "" }
+          $body = (gh release view $env:TAG --json body --jq .body) -join "`n"
 
           # Remove any previous VirusTotal section before appending the new one
           $body = [regex]::Replace($body, '(?s)\s*<!-- vt-start -->.*?<!-- vt-end -->', '')

@@ -13,8 +13,10 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <cwctype>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -23,11 +25,49 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <utility>
 #include <vector>
+#include <xutility>
 
 #include "detours.h"
+
+// ============================================================
+// What the C++ runtime calls when it is out of memory or a container is
+// misused. The runtime's own versions throw, which links in exception
+// handling although nothing here catches. These end the process instead.
+// Taken from Chrome++ Next (src/crt.cc), GPL-3.0.
+// ============================================================
+void* operator new(size_t size) {
+  void* const memory = std::malloc(size ? size : 1);
+  if (!memory) {
+    __fastfail(FAST_FAIL_FATAL_APP_EXIT);
+  }
+  return memory;
+}
+
+void operator delete(void* memory) noexcept {
+  std::free(memory);
+}
+
+void operator delete(void* memory, size_t) noexcept {
+  std::free(memory);
+}
+
+namespace std {
+
+[[noreturn]] void _Xlength_error(const char*) {
+  __fastfail(FAST_FAIL_FATAL_APP_EXIT);
+}
+
+[[noreturn]] void _Xout_of_range(const char*) {
+  __fastfail(FAST_FAIL_FATAL_APP_EXIT);
+}
+
+[[noreturn]] void _Xbad_function_call() {
+  __fastfail(FAST_FAIL_FATAL_APP_EXIT);
+}
+
+}  // namespace std
 
 // Lightweight lock (avoids pulling the STL mutex machinery into the DLL).
 struct SrwMutex {
@@ -45,64 +85,91 @@ static std::wstring UIntToWString(unsigned long v) {
 }
 
 // ============================================================
-// Forward exports of the real version.dll
-// NOP_FUNC provides enough bytes for Detours to patch the stub
+// The functions of Windows' version.dll. All but two are forwarded to
+// kernelbase.dll, which every process has loaded. Ordinals match the system
+// DLL (setdll imports ordinal 1).
 // ============================================================
-#define NOP_FUNC      \
-  {                   \
-    __nop();          \
-    __nop();          \
-    __nop();          \
-    __nop();          \
-    __nop();          \
-    __nop();          \
-    __nop();          \
-    __nop();          \
-    __nop();          \
-    __nop();          \
-    __nop();          \
-    __nop();          \
-    return __COUNTER__; \
-  }
+// lld-link (Clang build) ignores the ordinal of a forwarder. Without any
+// ordinals it numbers all exports by name, which gives the same 1-17.
+#ifdef __clang__
+#pragma comment(linker, "/export:GetFileVersionInfoA=kernelbase.GetFileVersionInfoA")
+#pragma comment(linker, "/export:GetFileVersionInfoByHandle=kernelbase.GetFileVersionInfoByHandle")
+#pragma comment(linker, "/export:GetFileVersionInfoExA=kernelbase.GetFileVersionInfoExA")
+#pragma comment(linker, "/export:GetFileVersionInfoExW=kernelbase.GetFileVersionInfoExW")
+#pragma comment(linker, "/export:GetFileVersionInfoSizeA=kernelbase.GetFileVersionInfoSizeA")
+#pragma comment(linker, "/export:GetFileVersionInfoSizeExA=kernelbase.GetFileVersionInfoSizeExA")
+#pragma comment(linker, "/export:GetFileVersionInfoSizeExW=kernelbase.GetFileVersionInfoSizeExW")
+#pragma comment(linker, "/export:GetFileVersionInfoSizeW=kernelbase.GetFileVersionInfoSizeW")
+#pragma comment(linker, "/export:GetFileVersionInfoW=kernelbase.GetFileVersionInfoW")
+#pragma comment(linker, "/export:VerFindFileA=kernelbase.VerFindFileA")
+#pragma comment(linker, "/export:VerFindFileW=kernelbase.VerFindFileW")
+#pragma comment(linker, "/export:VerLanguageNameA=kernelbase.VerLanguageNameA")
+#pragma comment(linker, "/export:VerLanguageNameW=kernelbase.VerLanguageNameW")
+#pragma comment(linker, "/export:VerQueryValueA=kernelbase.VerQueryValueA")
+#pragma comment(linker, "/export:VerQueryValueW=kernelbase.VerQueryValueW")
+#else
+#pragma comment(linker, "/export:GetFileVersionInfoA=kernelbase.GetFileVersionInfoA,@1")
+#pragma comment(linker, "/export:GetFileVersionInfoByHandle=kernelbase.GetFileVersionInfoByHandle,@2")
+#pragma comment(linker, "/export:GetFileVersionInfoExA=kernelbase.GetFileVersionInfoExA,@3")
+#pragma comment(linker, "/export:GetFileVersionInfoExW=kernelbase.GetFileVersionInfoExW,@4")
+#pragma comment(linker, "/export:GetFileVersionInfoSizeA=kernelbase.GetFileVersionInfoSizeA,@5")
+#pragma comment(linker, "/export:GetFileVersionInfoSizeExA=kernelbase.GetFileVersionInfoSizeExA,@6")
+#pragma comment(linker, "/export:GetFileVersionInfoSizeExW=kernelbase.GetFileVersionInfoSizeExW,@7")
+#pragma comment(linker, "/export:GetFileVersionInfoSizeW=kernelbase.GetFileVersionInfoSizeW,@8")
+#pragma comment(linker, "/export:GetFileVersionInfoW=kernelbase.GetFileVersionInfoW,@9")
+#pragma comment(linker, "/export:VerFindFileA=kernelbase.VerFindFileA,@10")
+#pragma comment(linker, "/export:VerFindFileW=kernelbase.VerFindFileW,@11")
+#pragma comment(linker, "/export:VerLanguageNameA=kernelbase.VerLanguageNameA,@14")
+#pragma comment(linker, "/export:VerLanguageNameW=kernelbase.VerLanguageNameW,@15")
+#pragma comment(linker, "/export:VerQueryValueA=kernelbase.VerQueryValueA,@16")
+#pragma comment(linker, "/export:VerQueryValueW=kernelbase.VerQueryValueW,@17")
+#endif
 
-#define EXPORT(name) \
-  extern "C" __declspec(dllexport) int __cdecl name() NOP_FUNC
+// x86 decorates __stdcall names (8 arguments = 32 bytes).
+#ifdef _M_IX86
+#pragma comment(linker, "/export:VerInstallFileA=_MyVerInstallFileA@32,@12")
+#pragma comment(linker, "/export:VerInstallFileW=_MyVerInstallFileW@32,@13")
+#elif defined(__clang__)
+#pragma comment(linker, "/export:VerInstallFileA=MyVerInstallFileA")
+#pragma comment(linker, "/export:VerInstallFileW=MyVerInstallFileW")
+#else
+#pragma comment(linker, "/export:VerInstallFileA=MyVerInstallFileA,@12")
+#pragma comment(linker, "/export:VerInstallFileW=MyVerInstallFileW,@13")
+#endif
 
-#pragma comment(linker, "/export:GetFileVersionInfoA=_GetFileVersionInfoA_fw,@1")
-#pragma comment(linker, "/export:GetFileVersionInfoByHandle=_GetFileVersionInfoByHandle_fw,@2")
-#pragma comment(linker, "/export:GetFileVersionInfoExA=_GetFileVersionInfoExA_fw,@3")
-#pragma comment(linker, "/export:GetFileVersionInfoExW=_GetFileVersionInfoExW_fw,@4")
-#pragma comment(linker, "/export:GetFileVersionInfoSizeA=_GetFileVersionInfoSizeA_fw,@5")
-#pragma comment(linker, "/export:GetFileVersionInfoSizeExA=_GetFileVersionInfoSizeExA_fw,@6")
-#pragma comment(linker, "/export:GetFileVersionInfoSizeExW=_GetFileVersionInfoSizeExW_fw,@7")
-#pragma comment(linker, "/export:GetFileVersionInfoSizeW=_GetFileVersionInfoSizeW_fw,@8")
-#pragma comment(linker, "/export:GetFileVersionInfoW=_GetFileVersionInfoW_fw,@9")
-#pragma comment(linker, "/export:VerFindFileA=_VerFindFileA_fw,@10")
-#pragma comment(linker, "/export:VerFindFileW=_VerFindFileW_fw,@11")
-#pragma comment(linker, "/export:VerInstallFileA=_VerInstallFileA_fw,@12")
-#pragma comment(linker, "/export:VerInstallFileW=_VerInstallFileW_fw,@13")
-#pragma comment(linker, "/export:VerLanguageNameA=_VerLanguageNameA_fw,@14")
-#pragma comment(linker, "/export:VerLanguageNameW=_VerLanguageNameW_fw,@15")
-#pragma comment(linker, "/export:VerQueryValueA=_VerQueryValueA_fw,@16")
-#pragma comment(linker, "/export:VerQueryValueW=_VerQueryValueW_fw,@17")
+// VerInstallFile* aren't in kernelbase.dll: load the system DLL when used.
+static FARPROC FindInWindowsVersionDll(const char* name) {
+  // The name alone would find this DLL.
+  wchar_t directory[MAX_PATH];
+  const UINT length = GetSystemDirectoryW(directory, MAX_PATH);
+  if (length == 0 || length >= MAX_PATH) return nullptr;
+  const std::wstring path =
+      std::wstring(directory, length) + L"\\version.dll";
+  const HMODULE dll = LoadLibraryW(path.c_str());
+  return dll ? GetProcAddress(dll, name) : nullptr;
+}
 
-EXPORT(_GetFileVersionInfoA_fw)
-EXPORT(_GetFileVersionInfoByHandle_fw)
-EXPORT(_GetFileVersionInfoExA_fw)
-EXPORT(_GetFileVersionInfoExW_fw)
-EXPORT(_GetFileVersionInfoSizeA_fw)
-EXPORT(_GetFileVersionInfoSizeExA_fw)
-EXPORT(_GetFileVersionInfoSizeExW_fw)
-EXPORT(_GetFileVersionInfoSizeW_fw)
-EXPORT(_GetFileVersionInfoW_fw)
-EXPORT(_VerFindFileA_fw)
-EXPORT(_VerFindFileW_fw)
-EXPORT(_VerInstallFileA_fw)
-EXPORT(_VerInstallFileW_fw)
-EXPORT(_VerLanguageNameA_fw)
-EXPORT(_VerLanguageNameW_fw)
-EXPORT(_VerQueryValueA_fw)
-EXPORT(_VerQueryValueW_fw)
+extern "C" DWORD APIENTRY MyVerInstallFileA(
+    DWORD flags, LPCSTR source_name, LPCSTR target_name, LPCSTR source_dir,
+    LPCSTR target_dir, LPCSTR current_dir, LPSTR temp_name,
+    PUINT temp_name_size) {
+  const auto install = reinterpret_cast<decltype(&VerInstallFileA)>(
+      FindInWindowsVersionDll("VerInstallFileA"));
+  return install ? install(flags, source_name, target_name, source_dir,
+                           target_dir, current_dir, temp_name, temp_name_size)
+                 : VIF_OUTOFMEMORY;
+}
+
+extern "C" DWORD APIENTRY MyVerInstallFileW(
+    DWORD flags, LPCWSTR source_name, LPCWSTR target_name, LPCWSTR source_dir,
+    LPCWSTR target_dir, LPCWSTR current_dir, LPWSTR temp_name,
+    PUINT temp_name_size) {
+  const auto install = reinterpret_cast<decltype(&VerInstallFileW)>(
+      FindInWindowsVersionDll("VerInstallFileW"));
+  return install ? install(flags, source_name, target_name, source_dir,
+                           target_dir, current_dir, temp_name, temp_name_size)
+                 : VIF_OUTOFMEMORY;
+}
 
 // ============================================================
 // Helpers — mirror upstream utils.cc
@@ -326,7 +393,7 @@ static void SyncIniWithTemplate() {
   // as raw lines and as key (lowercased) -> value, so an existing value is
   // carried over as-is rather than reset to the template's default.
   std::vector<std::wstring> existing_lines;
-  std::unordered_map<std::wstring, std::wstring> existing;
+  std::vector<std::pair<std::wstring, std::wstring>> existing;
   {
     std::vector<wchar_t> buffer(512);
     while (true) {
@@ -341,7 +408,8 @@ static void SyncIniWithTemplate() {
       existing_lines.push_back(entry);
       const size_t eq = entry.find(L'=');
       if (eq == std::wstring::npos) continue;
-      existing[ToLowerCopy(entry.substr(0, eq))] = entry.substr(eq + 1);
+      existing.emplace_back(ToLowerCopy(entry.substr(0, eq)),
+                            entry.substr(eq + 1));
     }
   }
 
@@ -350,9 +418,11 @@ static void SyncIniWithTemplate() {
   // default. Anything not in the template is left out.
   std::vector<std::wstring> new_lines;
   for (const auto& [key, default_value] : ParseIniTemplate()) {
-    const auto it = existing.find(ToLowerCopy(key));
-    new_lines.push_back(key + L"=" +
-                        ((it != existing.end()) ? it->second : default_value));
+    const std::wstring wanted = ToLowerCopy(key);
+    const std::wstring* value = &default_value;
+    for (const auto& [k, v] : existing)
+      if (k == wanted) value = &v;  // a repeated key: the last one wins
+    new_lines.push_back(key + L"=" + *value);
   }
 
   // Nothing to change: don't touch the file. (This runs on every launch,
@@ -1162,9 +1232,17 @@ struct FakedRead {
 };
 
 static SrwMutex g_faked_mutex;
-static std::unordered_map<HANDLE, FakedRead> g_faked;
+// Only a few manifests are open at once, so a linear search is enough.
+static std::vector<std::pair<HANDLE, FakedRead>> g_faked;
 // Lets the hot-path hooks skip the mutex entirely while nothing is faked.
 static std::atomic<size_t> g_faked_count{0};
+
+// The entry for `h`, or nullptr. Call with g_faked_mutex held.
+static FakedRead* FindFaked(HANDLE h) {
+  for (auto& [handle, faked] : g_faked)
+    if (handle == h) return &faked;
+  return nullptr;
+}
 
 }  // namespace ext_portable
 
@@ -1224,7 +1302,10 @@ static HANDLE WINAPI MyCreateFileW_Ext(
   ext_portable::FakedRead faked;
   faked.content = ext_portable::BuildInjected(original, info, ext->key_b64);
   std::lock_guard<SrwMutex> lock(ext_portable::g_faked_mutex);
-  ext_portable::g_faked[h] = std::move(faked);
+  if (ext_portable::FakedRead* old = ext_portable::FindFaked(h))
+    *old = std::move(faked);
+  else
+    ext_portable::g_faked.emplace_back(h, std::move(faked));
   ext_portable::g_faked_count.store(ext_portable::g_faked.size(),
                                     std::memory_order_relaxed);
   return h;
@@ -1233,10 +1314,9 @@ static HANDLE WINAPI MyCreateFileW_Ext(
 static BOOL WINAPI MyGetFileSizeEx_Ext(HANDLE hFile, PLARGE_INTEGER lpFileSize) {
   if (ext_portable::g_faked_count.load(std::memory_order_relaxed) != 0) {
     std::lock_guard<SrwMutex> lock(ext_portable::g_faked_mutex);
-    auto it = ext_portable::g_faked.find(hFile);
-    if (it != ext_portable::g_faked.end()) {
+    if (ext_portable::FakedRead* faked = ext_portable::FindFaked(hFile)) {
       if (lpFileSize)
-        lpFileSize->QuadPart = static_cast<LONGLONG>(it->second.content.size());
+        lpFileSize->QuadPart = static_cast<LONGLONG>(faked->content.size());
       return TRUE;
     }
   }
@@ -1249,9 +1329,8 @@ static BOOL WINAPI MyGetFileInformationByHandle_Ext(
   if (result && lpFileInformation &&
       ext_portable::g_faked_count.load(std::memory_order_relaxed) != 0) {
     std::lock_guard<SrwMutex> lock(ext_portable::g_faked_mutex);
-    auto it = ext_portable::g_faked.find(hFile);
-    if (it != ext_portable::g_faked.end()) {
-      const uint64_t size = it->second.content.size();
+    if (ext_portable::FakedRead* faked = ext_portable::FindFaked(hFile)) {
+      const uint64_t size = faked->content.size();
       lpFileInformation->nFileSizeHigh = static_cast<DWORD>(size >> 32);
       lpFileInformation->nFileSizeLow = static_cast<DWORD>(size & 0xFFFFFFFFu);
     }
@@ -1265,9 +1344,8 @@ static BOOL WINAPI MySetFilePointerEx_Ext(HANDLE hFile,
                                           DWORD dwMoveMethod) {
   if (ext_portable::g_faked_count.load(std::memory_order_relaxed) != 0) {
     std::lock_guard<SrwMutex> lock(ext_portable::g_faked_mutex);
-    auto it = ext_portable::g_faked.find(hFile);
-    if (it != ext_portable::g_faked.end()) {
-      auto& f = it->second;
+    if (ext_portable::FakedRead* faked = ext_portable::FindFaked(hFile)) {
+      auto& f = *faked;
       LONGLONG base = 0;
       switch (dwMoveMethod) {
         case FILE_BEGIN:   base = 0; break;
@@ -1300,9 +1378,8 @@ static BOOL WINAPI MyReadFile_Ext(HANDLE hFile, LPVOID lpBuffer,
                                    LPOVERLAPPED lpOverlapped) {
   if (ext_portable::g_faked_count.load(std::memory_order_relaxed) != 0) {
     std::lock_guard<SrwMutex> lock(ext_portable::g_faked_mutex);
-    auto it = ext_portable::g_faked.find(hFile);
-    if (it != ext_portable::g_faked.end()) {
-      auto& f = it->second;
+    if (ext_portable::FakedRead* faked = ext_portable::FindFaked(hFile)) {
+      auto& f = *faked;
       // An OVERLAPPED carries an explicit offset (base::File::Read(offset)
       // reads this way); otherwise read at the handle's current position.
       size_t pos = f.position;
@@ -1337,7 +1414,9 @@ static BOOL WINAPI MyReadFile_Ext(HANDLE hFile, LPVOID lpBuffer,
 static BOOL WINAPI MyCloseHandle_Ext(HANDLE hObject) {
   if (ext_portable::g_faked_count.load(std::memory_order_relaxed) != 0) {
     std::lock_guard<SrwMutex> lock(ext_portable::g_faked_mutex);
-    if (ext_portable::g_faked.erase(hObject) != 0) {
+    if (std::erase_if(ext_portable::g_faked, [hObject](const auto& entry) {
+          return entry.first == hObject;
+        }) != 0) {
       ext_portable::g_faked_count.store(ext_portable::g_faked.size(),
                                         std::memory_order_relaxed);
     }
@@ -2608,63 +2687,19 @@ static void InstallLoader() {
 }
 
 // ============================================================
-// Forward real version.dll — mirrors hijack.cc LoadVersion()
-// ============================================================
-static void LoadSysDll(HINSTANCE hModule) {
-  wchar_t sys_dir[MAX_PATH];
-  const UINT sys_dir_length = GetSystemDirectoryW(sys_dir, MAX_PATH);
-  if (sys_dir_length == 0 || sys_dir_length >= MAX_PATH) return;
-  const std::wstring dll_path =
-      std::wstring(sys_dir, sys_dir_length) + L"\\version.dll";
-
-  HINSTANCE real = LoadLibraryW(dll_path.c_str());
-  if (!real) return;
-
-  auto image_base = reinterpret_cast<PBYTE>(hModule);
-  auto dos = reinterpret_cast<PIMAGE_DOS_HEADER>(image_base);
-  if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
-  auto nt = reinterpret_cast<PIMAGE_NT_HEADERS>(image_base + dos->e_lfanew);
-  if (nt->Signature != IMAGE_NT_SIGNATURE) return;
-  auto exp = reinterpret_cast<PIMAGE_EXPORT_DIRECTORY>(
-      image_base + nt->OptionalHeader
-          .DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress);
-  auto names    = reinterpret_cast<DWORD*>(image_base + exp->AddressOfNames);
-  auto funcs    = reinterpret_cast<DWORD*>(image_base + exp->AddressOfFunctions);
-  auto ordinals = reinterpret_cast<WORD*>(image_base + exp->AddressOfNameOrdinals);
-
-  for (DWORD i = 0; i < exp->NumberOfNames; ++i) {
-    auto fn_name  = reinterpret_cast<char*>(image_base + names[i]);
-    auto real_fn  = reinterpret_cast<PBYTE>(GetProcAddress(real, fn_name));
-    auto stub     = reinterpret_cast<PBYTE>(image_base + funcs[ordinals[i]]);
-    if (!real_fn) continue;
-    DetourTransactionBegin();
-    DetourUpdateThread(GetCurrentThread());
-    DetourAttach(reinterpret_cast<LPVOID*>(&stub), real_fn);
-    DetourTransactionCommit();
-  }
-}
-
-// ============================================================
 // DllMain
 // ============================================================
 BOOL WINAPI DllMain(HINSTANCE hModule, DWORD dwReason, LPVOID) {
   if (dwReason == DLL_PROCESS_ATTACH) {
     DisableThreadLibraryCalls(hModule);
 
-    // Maintain the original function of version.dll. This runs in every
-    // process the DLL is loaded into (browser, renderer, GPU, utility,
-    // crashpad-handler, ...) because every one of them still needs the
-    // real GetFileVersionInfo*/Ver* exports to keep working — same as
-    // chrome++.cc's DllMain.
-    LoadSysDll(hModule);
-
     // Detour the exe's entry point. The actual hook set (MakeGreen,
     // SetAppId, RedirectPolicyBranch, SuppressFalseUpgradeNotification) is
     // decided later, inside Loader(), once the command line can be
     // inspected for "-type=" / "--portable" — exactly mirroring
     // chrome++.cc's InstallLoader()/Loader()/ChromePlusCommand() split.
-    // No hook other than the entry-point detour and the version.dll
-    // passthrough may be attached unconditionally here.
+    // No hook other than the entry-point detour may be attached
+    // unconditionally here.
     InstallLoader();
   }
   return TRUE;
